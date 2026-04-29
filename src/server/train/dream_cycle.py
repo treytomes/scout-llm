@@ -195,7 +195,7 @@ class DreamCycleJob(threading.Thread):
     def run(self):
         from ai_clients.tokenizer import load_tokenizer
         from model.loader import load_model
-        from model.lora import attach_lora, detach_lora, lora_state_dict, save_adapter_and_maybe_merge
+        from model.lora import attach_lora, detach_lora, lora_state_dict, save_adapter_and_maybe_merge, load_base_lora
         from torch.optim import AdamW
         from torch.utils.data import DataLoader
         from chat.conversation_store import get_conversation, set_conversation_status
@@ -238,8 +238,24 @@ class DreamCycleJob(threading.Thread):
             if use_lora:
                 logger.info("Dream cycle: Module 1 frozen — using LoRA adapter (r=%d α=%d)",
                             config.LORA_RANK, config.LORA_ALPHA)
+                # Load base LoRA if it exists — it becomes the frozen inner layer.
+                # The per-conv LoRA will be stacked on top of it.
+                from model.lora import LoRALinear
+                base_lora_loaded = False
+                if config.LORA_BASE_PATH.exists():
+                    load_base_lora(
+                        model.expert_modules[1],
+                        base_lora_path=config.LORA_BASE_PATH,
+                        rank=config.LORA_RANK,
+                        alpha=config.LORA_ALPHA,
+                    )
+                    base_lora_loaded = True
+                    logger.info("Dream cycle: base LoRA loaded from %s", config.LORA_BASE_PATH)
+
+                # Stack per-conv LoRA on top (wraps base LoRA if present)
                 attach_lora(model.expert_modules[1], rank=config.LORA_RANK, alpha=config.LORA_ALPHA)
-                # Only LoRA parameters should train
+
+                # Freeze everything; then enable only the outermost (per-conv) LoRA
                 for p in model.parameters():
                     p.requires_grad = False
                 for block in model.expert_modules[1].blocks:
@@ -249,7 +265,6 @@ class DreamCycleJob(threading.Thread):
                         for part in parts[:-1]:
                             parent = getattr(parent, part)
                         linear = getattr(parent, parts[-1])
-                        from model.lora import LoRALinear
                         if isinstance(linear, LoRALinear):
                             linear.lora_A.requires_grad = True
                             linear.lora_B.requires_grad = True
@@ -279,6 +294,9 @@ class DreamCycleJob(threading.Thread):
             if not trainable_params:
                 raise RuntimeError("No trainable parameters found for dream cycle.")
 
+            n_trainable = sum(p.numel() for p in trainable_params)
+            logger.info("Dream cycle: %d trainable params (%.1fK)", n_trainable, n_trainable / 1000)
+
             # ── SFT pass ───────────────────────────────────────────────────────
             self.phase = "sft"
 
@@ -286,6 +304,8 @@ class DreamCycleJob(threading.Thread):
             sft_iter = iter(sft_loader)
 
             optimizer = AdamW(trainable_params, lr=self.sft_lr)
+            sft_first_loss = None
+            sft_last_loss = None
 
             for step in range(self.sft_steps):
                 try:
@@ -306,8 +326,16 @@ class DreamCycleJob(threading.Thread):
                 optimizer.step()
                 optimizer.zero_grad()
 
+                loss_val = loss.item()
+                if sft_first_loss is None:
+                    sft_first_loss = loss_val
+                sft_last_loss = loss_val
+
                 self.progress = int((step + 1) / max(total_steps, 1) * 100)
-                logger.debug("Dream SFT step %d/%d loss %.4f", step + 1, self.sft_steps, loss.item())
+                logger.debug("Dream SFT step %d/%d loss %.4f", step + 1, self.sft_steps, loss_val)
+
+            logger.info("Dream SFT complete: loss %.4f → %.4f over %d steps",
+                        sft_first_loss, sft_last_loss, self.sft_steps)
 
             # ── DPO pass ───────────────────────────────────────────────────────
             if dpo_ds and self.dpo_steps > 0:
@@ -319,6 +347,8 @@ class DreamCycleJob(threading.Thread):
                 dpo_iter = iter(dpo_loader)
 
                 dpo_optimizer = AdamW(trainable_params, lr=self.dpo_lr)
+                dpo_first_loss = None
+                dpo_last_loss = None
 
                 for step in range(self.dpo_steps):
                     try:
@@ -336,10 +366,18 @@ class DreamCycleJob(threading.Thread):
                     dpo_optimizer.step()
                     dpo_optimizer.zero_grad()
 
+                    loss_val = loss.item()
+                    if dpo_first_loss is None:
+                        dpo_first_loss = loss_val
+                    dpo_last_loss = loss_val
+
                     self.progress = int(
                         (self.sft_steps + step + 1) / max(total_steps, 1) * 100
                     )
-                    logger.debug("Dream DPO step %d/%d loss %.4f", step + 1, self.dpo_steps, loss.item())
+                    logger.debug("Dream DPO step %d/%d loss %.4f", step + 1, self.dpo_steps, loss_val)
+
+                logger.info("Dream DPO complete: loss %.4f → %.4f over %d steps",
+                            dpo_first_loss, dpo_last_loss, self.dpo_steps)
             else:
                 logger.info("Dream cycle: no DPO pairs, skipping DPO pass.")
 
@@ -355,6 +393,9 @@ class DreamCycleJob(threading.Thread):
             from train.train import save_checkpoint, _frozen_state
 
             if use_lora:
+                # Token count of the SFT text — used as weight in the merge average
+                sft_token_count = len(tokenizer.encode(sft_text))
+
                 # Save this conversation's adapter; merge if threshold reached
                 merged = save_adapter_and_maybe_merge(
                     model=model,
@@ -364,6 +405,9 @@ class DreamCycleJob(threading.Thread):
                     merge_every=config.LORA_MERGE_EVERY,
                     rank=config.LORA_RANK,
                     alpha=config.LORA_ALPHA,
+                    token_weight=sft_token_count,
+                    base_lora_path=Path(config.LORA_BASE_PATH),
+                    base_decay=config.LORA_BASE_DECAY,
                 )
                 if merged:
                     logger.info("Dream cycle: LoRA merge completed — saving merged checkpoint")

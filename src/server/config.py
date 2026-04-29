@@ -164,6 +164,16 @@ LORA_MERGE_EVERY = 10
 # Where per-conversation LoRA adapters are saved before merging.
 LORA_ADAPTERS_DIR = DATA_PATH / "lora_adapters"
 
+# EMA decay for the persistent base LoRA layer.
+# base = decay * base + (1 - decay) * weighted_avg(pending)
+# 0.9  → each merge contributes 10% new signal; ~22 merges to fade to 10%
+# 0.95 → slower fade; ~45 merges to fade to 10%
+# 1.0  → no forgetting, pure accumulation
+LORA_BASE_DECAY = 0.9
+
+# Path to the persistent base LoRA adapter (Scout's accumulated relational memory).
+LORA_BASE_PATH = LORA_ADAPTERS_DIR / "base_lora.pt"
+
 #
 # Generation parameters (how the model speaks)
 #

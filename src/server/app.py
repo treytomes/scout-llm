@@ -1,8 +1,19 @@
+import logging
+
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 import config as config
+
+# Route scout-llm logger to uvicorn's output so dream cycle and training
+# messages appear in the server console without needing --log-level debug.
+_handler = logging.StreamHandler()
+_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+_scout_logger = logging.getLogger(config.LOGGER_NAME)
+_scout_logger.setLevel(logging.DEBUG)
+_scout_logger.addHandler(_handler)
+_scout_logger.propagate = False
 from routes import datasets
 from routes import tokenizer
 from routes import training

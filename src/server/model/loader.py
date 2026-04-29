@@ -120,6 +120,9 @@ def init_model_for_checkpoint(checkpoint_path, vocab_size, device, base_config=N
 def load_model(checkpoint_path, device):
     """
     Load tokenizer + model from checkpoint.
+
+    If a base LoRA file exists at config.LORA_BASE_PATH, attaches it to
+    Module 1 as the persistent relational memory layer.
     """
 
     tokenizer = load_tokenizer()
@@ -129,6 +132,20 @@ def load_model(checkpoint_path, device):
     model = init_model_for_checkpoint(checkpoint_path, vocab_size, device)
 
     checkpoint, state = load_checkpoint(checkpoint_path, model, device)
+
+    # Attach base LoRA if it exists and Module 1 is present and frozen
+    if (
+        len(model.expert_modules) >= 2
+        and not any(p.requires_grad for p in model.expert_modules[1].parameters())
+        and config.LORA_BASE_PATH.exists()
+    ):
+        from .lora import load_base_lora
+        load_base_lora(
+            model.expert_modules[1],
+            base_lora_path=config.LORA_BASE_PATH,
+            rank=config.LORA_RANK,
+            alpha=config.LORA_ALPHA,
+        )
 
     model.eval()
 

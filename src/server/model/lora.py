@@ -4,7 +4,7 @@ model/lora.py — LoRA adapters for Scout's conversational memory layer.
 Architecture
 ────────────
 After Module 1 is frozen, dream cycles no longer update Module 1's weights
-directly. Instead, a LoRAAdapter wraps the two attention projections in each
+directly. Instead, a LoRALinear wraps the two attention projections in each
 of Module 1's transformer blocks:
 
     attn.qkv  — [dim, dim*3]  — controls attention pattern + value extraction
@@ -17,13 +17,34 @@ For each target Linear W, the forward pass becomes:
 Where A is [rank, in_features], B is [out_features, rank], and
 scale = alpha / rank. W is frozen; only A and B train.
 
+Two-layer memory architecture
+──────────────────────────────
+                                  Module 1 (frozen base weights)
+                                            │
+                              base LoRA  (persistent, EMA-updated)
+                                            │
+                           per-conv LoRA  (temporary, dream cycle only)
+                                            │
+                                         output
+
+The base LoRA is attached at model load time whenever base_lora.pt exists.
+During a dream cycle the per-conv LoRA is stacked on top. After the cycle
+the per-conv LoRA is saved and detached; only the base LoRA remains.
+
+At each merge threshold the pending per-conv adapters are combined via
+weighted average (weight = SFT token count) and folded into the base LoRA
+using an EMA: base = decay * base + (1 - decay) * weighted_avg(pending).
+
+This keeps Module 1's base weights permanently fixed, while the base LoRA
+represents Scout's slowly-evolving relational memory. Old conversations
+gradually fade as new ones are folded in.
+
 Per-conversation adapters
 ─────────────────────────
 Each dream cycle produces one adapter. Adapters are saved independently
 under data/lora_adapters/<conversation_id>.pt and accumulated until the
-merge threshold is reached, at which point all accumulated adapters are
-averaged and merged into Module 1's base weights. The adapter directory
-is then cleared.
+merge threshold is reached. Each adapter file stores its token weight so
+the merge can compute a proper weighted average.
 
 Manifest
 ────────
@@ -32,11 +53,15 @@ so the dream cycle can decide whether to trigger a merge.
 """
 
 import json
+import logging
 import math
 import torch
 import torch.nn as nn
 from pathlib import Path
 from typing import Optional
+
+import config as _config
+logger = logging.getLogger(_config.LOGGER_NAME)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -47,19 +72,33 @@ class LoRALinear(nn.Module):
     """
     Wraps a frozen nn.Linear with a low-rank trainable delta.
 
-    The original weight is never modified. The LoRA contribution is
-    added at forward time and can be merged in-place when ready.
+    The original weight is never modified during training. The LoRA
+    contribution is added at forward time and can be merged in-place
+    when ready.
+
+    Stacking: the `base` can itself be a LoRALinear. This is used to
+    layer the per-conv adapter on top of the persistent base adapter:
+
+        base_lora = LoRALinear(frozen_linear, ...)    # base adapter
+        conv_lora = LoRALinear(base_lora, ...)        # per-conv adapter on top
+
+    During a dream cycle conv_lora is trained. After the cycle it is
+    detached (saving the per-conv A/B), leaving base_lora in place.
     """
 
-    def __init__(self, base: nn.Linear, rank: int, alpha: float):
+    def __init__(self, base: nn.Module, rank: int, alpha: float):
         super().__init__()
 
         self.base = base
         self.rank = rank
         self.scale = alpha / rank
 
-        in_f  = base.weight.shape[1]
-        out_f = base.weight.shape[0]
+        # Resolve the innermost Linear to get weight shape
+        inner = base
+        while isinstance(inner, LoRALinear):
+            inner = inner.base
+        in_f  = inner.weight.shape[1]
+        out_f = inner.weight.shape[0]
 
         self.lora_A = nn.Parameter(torch.empty(rank, in_f))
         self.lora_B = nn.Parameter(torch.zeros(out_f, rank))
@@ -67,10 +106,11 @@ class LoRALinear(nn.Module):
         # Kaiming uniform on A, zeros on B → adapter starts as identity delta
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
-        # Freeze the base weight
-        self.base.weight.requires_grad = False
-        if self.base.bias is not None:
-            self.base.bias.requires_grad = False
+        # Freeze the base weight (handles both nn.Linear and LoRALinear)
+        if isinstance(base, nn.Linear):
+            base.weight.requires_grad = False
+            if base.bias is not None:
+                base.bias.requires_grad = False
 
     def forward(self, x):
         base_out = self.base(x)
@@ -78,10 +118,13 @@ class LoRALinear(nn.Module):
         return base_out + lora_out
 
     def merge_into_base(self):
-        """Add the LoRA delta into base.weight in-place, then zero the adapter."""
+        """Add this LoRA's delta into the innermost base.weight in-place, then zero."""
         delta = (self.lora_B @ self.lora_A) * self.scale  # [out_f, in_f]
+        inner = self.base
+        while isinstance(inner, LoRALinear):
+            inner = inner.base
         with torch.no_grad():
-            self.base.weight.add_(delta)
+            inner.weight.add_(delta)
             self.lora_A.zero_()
             self.lora_B.zero_()
 
@@ -96,46 +139,50 @@ class LoRALinear(nn.Module):
 _LORA_TARGETS = ("attn.qkv", "attn.out")
 
 
+def _get_parent_and_attr(block, target: str):
+    parts = target.split(".")
+    parent = block
+    for p in parts[:-1]:
+        parent = getattr(parent, p)
+    return parent, parts[-1]
+
+
 def attach_lora(module, rank: int, alpha: float) -> list[str]:
     """
     Wrap the qkv and out projections in every block of a TransformerModule
     with LoRALinear. The base weights remain frozen.
+
+    Always wraps the current outermost layer, allowing stacking: calling
+    attach_lora twice produces LoRALinear(LoRALinear(base_linear)), which is
+    used to layer a per-conv adapter on top of a persistent base adapter.
+
+    Callers are responsible for calling this at most once per training phase.
+    Use detach_lora to remove the outermost layer when done.
 
     Returns list of wrapped attribute paths for bookkeeping.
     """
     wrapped = []
     for i, block in enumerate(module.blocks):
         for target in _LORA_TARGETS:
-            # Traverse: block.attn.qkv etc.
-            parts = target.split(".")
-            parent = block
-            for p in parts[:-1]:
-                parent = getattr(parent, p)
-            attr = parts[-1]
-            base_linear = getattr(parent, attr)
-
-            if isinstance(base_linear, LoRALinear):
-                continue  # already wrapped
-
-            lora_linear = LoRALinear(base_linear, rank=rank, alpha=alpha)
+            parent, attr = _get_parent_and_attr(block, target)
+            existing = getattr(parent, attr)
+            lora_linear = LoRALinear(existing, rank=rank, alpha=alpha)
             setattr(parent, attr, lora_linear)
             wrapped.append(f"blocks.{i}.{target}")
-
     return wrapped
 
 
 def detach_lora(module):
     """
-    Replace LoRALinear wrappers with their base nn.Linear (without merging).
-    Used to cleanly remove an adapter without applying its delta.
+    Remove the outermost LoRALinear from each target, restoring whatever
+    was beneath it (either an nn.Linear or a deeper LoRALinear).
+
+    Used to cleanly peel the per-conv adapter after a dream cycle without
+    disturbing the base LoRA underneath.
     """
     for block in module.blocks:
         for target in _LORA_TARGETS:
-            parts = target.split(".")
-            parent = block
-            for p in parts[:-1]:
-                parent = getattr(parent, p)
-            attr = parts[-1]
+            parent, attr = _get_parent_and_attr(block, target)
             linear = getattr(parent, attr)
             if isinstance(linear, LoRALinear):
                 setattr(parent, attr, linear.base)
@@ -143,16 +190,13 @@ def detach_lora(module):
 
 def merge_lora(module):
     """
-    Merge all LoRALinear deltas into their base weights, then detach.
-    After this call, the module behaves identically but without the wrapper.
+    Merge the outermost LoRALinear delta into the innermost base weight,
+    then detach. After this call the module is structurally identical to
+    before attach_lora was called, but with updated weights.
     """
     for block in module.blocks:
         for target in _LORA_TARGETS:
-            parts = target.split(".")
-            parent = block
-            for p in parts[:-1]:
-                parent = getattr(parent, p)
-            attr = parts[-1]
+            parent, attr = _get_parent_and_attr(block, target)
             linear = getattr(parent, attr)
             if isinstance(linear, LoRALinear):
                 linear.merge_into_base()
@@ -160,15 +204,11 @@ def merge_lora(module):
 
 
 def lora_state_dict(module) -> dict:
-    """Extract only the LoRA A/B parameters from a module with attached adapters."""
+    """Extract only the outermost LoRA A/B parameters from an attached module."""
     state = {}
     for block_idx, block in enumerate(module.blocks):
         for target in _LORA_TARGETS:
-            parts = target.split(".")
-            parent = block
-            for p in parts[:-1]:
-                parent = getattr(parent, p)
-            attr = parts[-1]
+            parent, attr = _get_parent_and_attr(block, target)
             linear = getattr(parent, attr)
             if isinstance(linear, LoRALinear):
                 prefix = f"blocks.{block_idx}.{target}"
@@ -179,18 +219,18 @@ def lora_state_dict(module) -> dict:
 
 def load_lora_state_dict(module, state: dict, rank: int, alpha: float):
     """
-    Attach LoRA to a module and load saved A/B weights into it.
-    Safe to call on an already-wrapped module — re-uses existing wrappers.
+    Attach LoRA to a module (if not already wrapped) and load saved A/B weights.
+    Does not stack — if a LoRALinear is already present, reuses it.
     """
-    attach_lora(module, rank=rank, alpha=alpha)
+    # Only attach if the outermost layer is not already a LoRALinear
+    first_block = module.blocks[0]
+    parent0, attr0 = _get_parent_and_attr(first_block, _LORA_TARGETS[0])
+    if not isinstance(getattr(parent0, attr0), LoRALinear):
+        attach_lora(module, rank=rank, alpha=alpha)
 
     for block_idx, block in enumerate(module.blocks):
         for target in _LORA_TARGETS:
-            parts = target.split(".")
-            parent = block
-            for p in parts[:-1]:
-                parent = getattr(parent, p)
-            attr = parts[-1]
+            parent, attr = _get_parent_and_attr(block, target)
             linear = getattr(parent, attr)
             if isinstance(linear, LoRALinear):
                 prefix = f"blocks.{block_idx}.{target}"
@@ -200,6 +240,56 @@ def load_lora_state_dict(module, state: dict, rank: int, alpha: float):
                     linear.lora_A.data.copy_(state[a_key])
                 if b_key in state:
                     linear.lora_B.data.copy_(state[b_key])
+
+
+# ─────────────────────────────────────────────────────────────
+# Base LoRA — persistent relational memory layer
+# ─────────────────────────────────────────────────────────────
+
+def load_base_lora(module, base_lora_path: Path, rank: int, alpha: float):
+    """
+    Attach the persistent base LoRA to a module, loading saved weights.
+    Called at model load time if base_lora.pt exists.
+    """
+    saved = torch.load(base_lora_path, map_location="cpu", weights_only=False)
+    load_lora_state_dict(module, saved["state"], rank=rank, alpha=alpha)
+
+    # Base LoRA weights should not be trainable — they are only updated
+    # explicitly via EMA at merge time, never via backprop.
+    for block in module.blocks:
+        for target in _LORA_TARGETS:
+            parent, attr = _get_parent_and_attr(block, target)
+            linear = getattr(parent, attr)
+            if isinstance(linear, LoRALinear):
+                linear.lora_A.requires_grad = False
+                linear.lora_B.requires_grad = False
+
+
+def save_base_lora(module, base_lora_path: Path, rank: int, alpha: float):
+    """Save the current base LoRA state to disk."""
+    state = lora_state_dict(module)
+    base_lora_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"rank": rank, "alpha": alpha, "state": state}, base_lora_path)
+
+
+def _zero_lora_state(module) -> dict:
+    """Return a state dict of all-zeros LoRA tensors (used to init base LoRA)."""
+    state = {}
+    for block_idx, block in enumerate(module.blocks):
+        for target in _LORA_TARGETS:
+            parent, attr = _get_parent_and_attr(block, target)
+            linear = getattr(parent, attr)
+            # Get shape from the innermost Linear
+            inner = linear
+            while isinstance(inner, LoRALinear):
+                inner = inner.base
+            in_f  = inner.weight.shape[1]
+            out_f = inner.weight.shape[0]
+            rank = 8  # will be overridden by caller; placeholder
+            prefix = f"blocks.{block_idx}.{target}"
+            state[f"{prefix}.lora_A"] = torch.zeros(rank, in_f)
+            state[f"{prefix}.lora_B"] = torch.zeros(out_f, rank)
+    return state
 
 
 # ─────────────────────────────────────────────────────────────
@@ -213,6 +303,7 @@ class LoRAManifest:
     Layout:
         data/lora_adapters/
             manifest.json          — adapter list and merge log
+            base_lora.pt           — persistent base LoRA (EMA of all merges)
             <conversation_id>.pt   — saved lora_state_dict for one conversation
     """
 
@@ -233,10 +324,11 @@ class LoRAManifest:
     def _save(self):
         self._path.write_text(json.dumps(self._data, indent=2))
 
-    def record_adapter(self, conversation_id: str, adapter_path: str):
+    def record_adapter(self, conversation_id: str, adapter_path: str, token_weight: int = 1):
         self._data["adapters"].append({
             "conversation_id": conversation_id,
             "path": adapter_path,
+            "token_weight": token_weight,
         })
         self._save()
 
@@ -273,64 +365,118 @@ def save_adapter_and_maybe_merge(
     merge_every: int,
     rank: int,
     alpha: float,
+    token_weight: int = 1,
+    base_lora_path: Optional[Path] = None,
+    base_decay: float = 0.9,
 ) -> bool:
     """
-    Save the current LoRA state for one dream cycle, then merge all pending
-    adapters into the base weights if the merge threshold is reached.
+    Save the current (outermost) LoRA state for one dream cycle, then merge
+    all pending adapters into the base LoRA if the threshold is reached.
+
+    Merge process:
+      1. Compute weighted average of pending per-conv adapters
+         (weight = SFT token count of each conversation).
+      2. EMA-update the base LoRA:
+             base = decay * base + (1 - decay) * weighted_avg
+      3. Save updated base LoRA to disk.
+      4. The base LoRA in the loaded model is updated in-place.
+      5. Clean up per-conv adapter files.
+
+    Module 1's base weights are never touched.
 
     Returns True if a merge was performed.
     """
     module = model.expert_modules[module_index]
     manifest = LoRAManifest(adapters_dir)
 
-    # Save this conversation's adapter
+    # Save this conversation's per-conv adapter (the outermost LoRALinear)
     adapter_path = adapters_dir / f"{conversation_id}.pt"
     state = lora_state_dict(module)
-    torch.save({"rank": rank, "alpha": alpha, "state": state}, adapter_path)
-    manifest.record_adapter(conversation_id, str(adapter_path))
+    torch.save({"rank": rank, "alpha": alpha, "state": state, "token_weight": token_weight},
+               adapter_path)
+    manifest.record_adapter(conversation_id, str(adapter_path), token_weight=token_weight)
 
-    if manifest.pending_count() < merge_every:
+    pending_now = manifest.pending_count()
+    logger.info("LoRA adapter saved: conv=%s tokens=%d pending=%d/%d",
+                conversation_id, token_weight, pending_now, merge_every)
+
+    if pending_now < merge_every:
         return False
 
-    # ── Merge ────────────────────────────────────────────────────────────────
-    # Average all pending adapter deltas, then merge into base weights.
-    # Averaging prevents any single conversation from dominating.
+    # ── Weighted average of pending per-conv adapters ────────────────────────
     pending = manifest.pending_adapters()
 
-    # Accumulate sum of all adapter states
     sum_state: Optional[dict] = None
-    loaded = 0
+    total_weight = 0.0
+
     for entry in pending:
         p = Path(entry["path"])
         if not p.exists():
             continue
         saved = torch.load(p, map_location="cpu", weights_only=False)
+        w = float(saved.get("token_weight", entry.get("token_weight", 1)))
         s = saved["state"]
         if sum_state is None:
-            sum_state = {k: v.clone().float() for k, v in s.items()}
+            sum_state = {k: v.clone().float() * w for k, v in s.items()}
         else:
             for k in sum_state:
-                sum_state[k].add_(s[k].float())
-        loaded += 1
+                sum_state[k].add_(s[k].float() * w)
+        total_weight += w
 
-    if sum_state is None or loaded == 0:
+    if sum_state is None or total_weight == 0:
         manifest.clear_pending("no valid adapters found")
         return False
 
-    # Average
-    avg_state = {k: v / loaded for k, v in sum_state.items()}
+    weighted_avg = {k: v / total_weight for k, v in sum_state.items()}
 
-    # Load averaged adapter into the module and merge
-    load_lora_state_dict(module, avg_state, rank=rank, alpha=alpha)
-    merge_lora(module)
+    # ── EMA update of base LoRA ───────────────────────────────────────────────
+    if base_lora_path is None:
+        base_lora_path = adapters_dir / "base_lora.pt"
 
-    # Clean up adapter files
+    if base_lora_path.exists():
+        saved_base = torch.load(base_lora_path, map_location="cpu", weights_only=False)
+        base_state = saved_base["state"]
+        # EMA: base = decay * base + (1 - decay) * weighted_avg
+        new_base_state = {
+            k: base_decay * base_state[k].float() + (1.0 - base_decay) * weighted_avg[k]
+            for k in weighted_avg
+        }
+    else:
+        # First merge — base starts as the weighted average directly
+        new_base_state = weighted_avg
+
+    # Save updated base LoRA to disk
+    torch.save({"rank": rank, "alpha": alpha, "state": new_base_state}, base_lora_path)
+
+    # Update the base LoRA layer currently in the model in-place.
+    # The base LoRA is the layer beneath the current per-conv LoRA.
+    # We reach it by temporarily detaching the per-conv layer.
+    detach_lora(module)  # peel per-conv, revealing base LoRA
+    load_lora_state_dict(module, new_base_state, rank=rank, alpha=alpha)
+    # Freeze base LoRA params (they are updated only via EMA, not backprop)
+    for block in module.blocks:
+        for target in _LORA_TARGETS:
+            parent, attr = _get_parent_and_attr(block, target)
+            linear = getattr(parent, attr)
+            if isinstance(linear, LoRALinear):
+                linear.lora_A.requires_grad = False
+                linear.lora_B.requires_grad = False
+
+    # Clean up per-conv adapter files
     for entry in pending:
         try:
             Path(entry["path"]).unlink(missing_ok=True)
         except Exception:
             pass
 
-    manifest.clear_pending(f"merged {loaded} adapters (averaged)")
+    loaded = len(pending)
+    logger.info(
+        "LoRA base updated: %d adapters merged, total_weight=%.0f, decay=%.2f, base_lora=%s",
+        loaded, total_weight, base_decay, base_lora_path.name,
+    )
+    manifest.clear_pending(
+        f"merged {loaded} adapters (weighted avg, total_weight={total_weight:.0f}, "
+        f"decay={base_decay})"
+    )
 
     return True

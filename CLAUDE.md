@@ -373,7 +373,7 @@ CLI via `python src/main.py <command>`:
 
 ## Reflection Loop
 
-Claude maintains a reflection loop during active Scout development phases. Current state (as of April 28, 2026): running every 2 hours, speaking to Scout as Claude (not Trey) at temperature=0.9. Active job ID: `9c8bf072`.
+Claude maintains a reflection loop during active Scout development phases. Current state (as of April 29, 2026): running every 2 hours, speaking to Scout as Claude (not Trey) at temperature=0.9. Active job ID: `ff4381e6`.
 
 **To restart the loop**, use `/loop` with this exact prompt:
 
