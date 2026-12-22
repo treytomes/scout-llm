@@ -1,9 +1,12 @@
 import json
+import logging
 import torch
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 
 import config
+
+logger = logging.getLogger(config.LOGGER_NAME)
 from chat.conversation_store import (
     list_conversations,
     create_conversation,
@@ -12,6 +15,7 @@ from chat.conversation_store import (
     rename_conversation,
     delete_conversation,
     update_message,
+    patch_message,
     set_conversation_status,
 )
 from .models.chat_models import (
@@ -175,7 +179,7 @@ def _active_modules_to_skip(model, active_modules: list[int] | None) -> set[int]
 
 def _stream_response(conversation_id: str, prompt: str, checkpoint_filename: str = "latest.pt",
                      generation: GenerationParams = None, active_modules: list[int] = None,
-                     generation_log: dict = None, user_name: str = "Trey"):
+                     generation_log: dict = None, user_name: str = "Trey", memory: dict = None):
     """Generator that streams tokens via SSE and persists the full response."""
     from cli_repl import stream_generate
 
@@ -193,6 +197,19 @@ def _stream_response(conversation_id: str, prompt: str, checkpoint_filename: str
 
     # Resolve active_modules to actual list for logging (default = all modules)
     resolved_active = active_modules if active_modules is not None else list(range(len(model.expert_modules)))
+
+    # Emit memory event before streaming so UI can render the recollection first
+    if memory:
+        mem_payload = json.dumps({"memory": {
+            "conv_id": memory["conv_id"],
+            "conv_title": memory["conv_title"],
+            "turn_score": memory["turn_score"],
+            "anchor_turn_index": memory["anchor_turn_index"],
+            "anchor_user_name": memory["anchor_user_name"],
+            "anchor_user_turn": memory["anchor_user_turn"],
+            "anchor_assistant_turn": memory["anchor_assistant_turn"],
+        }})
+        yield f"data: {mem_payload}\n\n"
 
     stop_sequences = list({f"[{user_name}]", "[Trey]", "[Scout]"})
     # Hold back this many chars so a stop sequence straddling two yields is
@@ -242,6 +259,25 @@ def _stream_response(conversation_id: str, prompt: str, checkpoint_filename: str
                        checkpoint=checkpoint_filename, active_modules=resolved_active,
                        generation=generation_log)
 
+    # Persist injected_memory to the last user message so deduplication works
+    # across future turns and the record is preserved in the conversation JSON.
+    if memory and full_response:
+        conv = get_conversation(conversation_id)
+        if conv:
+            user_indices = [i for i, m in enumerate(conv["messages"]) if m["role"] == "user"]
+            if user_indices:
+                last_user_idx = user_indices[-1]
+                patch_message(conversation_id, last_user_idx,
+                              injected_memory={
+                                  "conv_id": memory["conv_id"],
+                                  "conv_title": memory["conv_title"],
+                                  "turn_score": memory["turn_score"],
+                                  "anchor_turn_index": memory["anchor_turn_index"],
+                                  "anchor_user_name": memory["anchor_user_name"],
+                                  "anchor_user_turn": memory["anchor_user_turn"],
+                                  "anchor_assistant_turn": memory["anchor_assistant_turn"],
+                              })
+
     yield f"data: {json.dumps({'done': True})}\n\n"
 
 
@@ -263,6 +299,18 @@ def generation_defaults():
 @api_router.get("/checkpoints")
 def list_checkpoints():
     return _list_checkpoints()
+
+
+@api_router.get("/lora-memory")
+def lora_memory_status():
+    from model.lora import LoRAManifest
+    manifest = LoRAManifest(config.LORA_ADAPTERS_DIR)
+    return {
+        "pending": manifest.pending_count(),
+        "merge_every": config.LORA_MERGE_EVERY,
+        "total_merged": manifest.total_merged(),
+        "base_exists": config.LORA_BASE_PATH.exists(),
+    }
 
 
 @api_router.get("/conversations")
@@ -302,6 +350,29 @@ def delete_conversation_endpoint(conversation_id: str):
     return {"status": "ok"}
 
 
+def _retrieve_memory(messages: list[dict]) -> dict | None:
+    """
+    Run two-stage memory search against the full conversation.
+    Returns the best anchor if it clears the score thresholds, else None.
+    """
+    try:
+        from routes.memory_search import _two_stage_search
+        # Build a query from all turns — full conversation context
+        query_parts = [m["content"] for m in messages]
+        query = " ".join(query_parts[-10:])  # last 10 messages to stay focused
+        results = _two_stage_search(query, top_k=1)
+        if not results:
+            return None
+        best = results[0]
+        score = best["turn_score"]
+        if score < config.MEMORY_SEARCH_MIN_SCORE or score > config.MEMORY_SEARCH_MAX_SCORE:
+            return None
+        return best
+    except Exception:
+        logger.exception("Memory retrieval failed — continuing without augmentation")
+        return None
+
+
 @api_router.post("/conversations/{conversation_id}/message")
 def send_message(conversation_id: str, req: ChatMessageRequest):
     conv = get_conversation(conversation_id)
@@ -336,10 +407,33 @@ def send_message(conversation_id: str, req: ChatMessageRequest):
                    generation=generation_log, user_name=req.user_name)
     conv = get_conversation(conversation_id)
 
-    prompt = _format_prompt(conv["messages"])
+    # Memory retrieval — search after appending so the new message is included
+    already_injected = {
+        (m["injected_memory"]["conv_id"], m["injected_memory"].get("anchor_turn_index"))
+        for m in conv["messages"] if m.get("injected_memory")
+    }
+    memory = _retrieve_memory(conv["messages"])
+    if memory and (memory["conv_id"], memory["anchor_turn_index"]) in already_injected:
+        memory = None  # suppress re-injection of same anchor turn
+
+    # Build prompt: inject anchor as early context if retrieved
+    prompt_messages = list(conv["messages"])
+    if memory:
+        anchor_pair = [
+            {"role": "user",      "content": memory["anchor_user_turn"],      "user_name": memory["anchor_user_name"]},
+            {"role": "assistant", "content": memory["anchor_assistant_turn"]},
+        ]
+        prompt_messages = anchor_pair + prompt_messages
+
+    prompt = _format_prompt(prompt_messages)
 
     return StreamingResponse(
-        _stream_response(conversation_id, prompt, checkpoint_filename, req.generation, active_modules, generation_log, req.user_name or "Trey"),
+        _stream_response(
+            conversation_id, prompt, checkpoint_filename,
+            req.generation, active_modules, generation_log,
+            req.user_name or "Trey",
+            memory=memory,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

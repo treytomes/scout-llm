@@ -26,7 +26,7 @@ class DatasetRepository:
             normalizer = entry.get("normalizer")
             if not normalizer:
                 continue
-            result.append(DatasetInfo(key, entry.get("hf_path"), normalizer))
+            result.append(DatasetInfo(key, entry.get("hf_path"), normalizer, entry.get("local_path")))
         return result
 
     def load_dataset_info(self, name: str) -> DatasetInfo:

@@ -1,8 +1,9 @@
 const NAV_LINKS = [
-  { label: "Control Panel", href: "/" },
-  { label: "Chat",          href: "/chat/" },
+  { label: "Chat",          href: "/" },
+  { label: "Control Panel", href: "/control-panel/" },
   { label: "Training",      href: "/training/" },
   { label: "Tokenizer",     href: "/tokenizer/" },
+  { label: "Memory Search", href: "/memory-search/" },
 ];
 
 export function insertNav() {

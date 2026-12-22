@@ -150,16 +150,31 @@ MODEL_CONVERSATIONAL = {
 # Rank of the low-rank decomposition. r=8 gives ~295K params per adapter
 # across Module 1's 7 blocks (qkv + out projections). Large enough to hold
 # relational texture; small enough that drift per conversation is bounded.
+# ──────────────────────────────────────────────────────────────────────────────
+# Memory Search
+# ──────────────────────────────────────────────────────────────────────────────
+
+# Cosine similarity floor — retrievals below this score are ignored.
+MEMORY_SEARCH_MIN_SCORE = 0.4
+
+# Cosine similarity ceiling — retrievals above this are suppressed (too identical,
+# or the conversation is already in this territory).
+MEMORY_SEARCH_MAX_SCORE = 0.85
+
+# Number of turns on each side of the best-matching turn-pair to include in
+# the injected window. 3 → up to 7 turns total (3 before + match + 3 after).
+MEMORY_WINDOW_RADIUS = 3
+
 LORA_RANK = 8
 
 # Alpha scales the LoRA contribution: effective_scale = alpha / rank.
 # alpha=16 → scale=2.0, keeping the adapter signal comparable to base weights.
 LORA_ALPHA = 16
 
-# After this many dream cycles, merge all accumulated adapters into Module 1's
-# base weights and reset. Configurable — start conservative, revisit after
-# observing how much individual conversations shift the weights.
-LORA_MERGE_EVERY = 10
+# Merge after every dream cycle so each conversation's influence is immediately
+# available to the next. Decay (0.9) bounds the per-conversation contribution
+# to 10% of the base — continuous but not volatile.
+LORA_MERGE_EVERY = 1
 
 # Where per-conversation LoRA adapters are saved before merging.
 LORA_ADAPTERS_DIR = DATA_PATH / "lora_adapters"
@@ -183,7 +198,7 @@ LORA_BASE_PATH = LORA_ADAPTERS_DIR / "base_lora.pt"
 # Kept short intentionally — Scout's coherent window at 50M is ~3 sentences.
 # Increase as coherence improves with scale.
 # MAX_NEW_TOKENS = BLOCK_SIZE // 4
-MAX_NEW_TOKENS = BLOCK_SIZE
+MAX_NEW_TOKENS = 384
 
 # Temperature controls randomness in sampling.
 # Lower values → safer, repetitive, predictable.
@@ -215,4 +230,4 @@ TOP_K          = 40
 # | 1.0 | off |
 # | 1.1 | mild |
 # | 1.2–1.5 | strong |
-REP_PENALTY    = 1.3
+REP_PENALTY    = 1.15

@@ -32,5 +32,24 @@
     "hf_path": null,
     "normalizer": "ScoutDialogueNormalizer",
     "description": "Friction synthetic dialogue corpus for Module 1 identity anchoring. Covers conversational pressure scenarios: tired/flat replies, gentle skepticism, pushback on Scout herself, 'why does this matter' questions, mild confusion. Scout navigates each while holding her voice and returning to herself. Designed to anchor identity beyond calm-water conditions."
+  },
+
+  "m2_seneca_letters": {
+    "hf_path": null,
+    "local_path": "data/corpus/module2_reflective/Letters to Lucilius, Seneca.txt",
+    "normalizer": "SenecaLettersNormalizer",
+    "description": "Seneca's 124 Letters to Lucilius. Extracted from jamescalam/stoic-corpus. First-person Stoic correspondence — each letter moves from a small observation to a larger argument about how to live."
+  },
+  "m2_meditations": {
+    "hf_path": null,
+    "local_path": "data/corpus/module2_reflective/Meditations, Emperor of Rome Marcus Aurelius.txt",
+    "normalizer": "MeditationsNormalizer",
+    "description": "Marcus Aurelius, Meditations (George Long translation, Gutenberg). Private first-person Stoic self-address, 12 books of numbered sections."
+  },
+  "m2_anne_frank": {
+    "hf_path": null,
+    "local_path": "data/corpus/module2_reflective/The Diary of a Young Girl, by Anne Frank.txt",
+    "normalizer": "AnneFrankDiaryNormalizer",
+    "description": "Anne Frank, The Diary of a Young Girl (Gutenberg). Dated diary entries — authentic first-person interiority under pressure."
   }
 }

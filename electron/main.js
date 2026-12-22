@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell } = require("electron");
+const { app, BrowserWindow, shell, Menu } = require("electron");
 const { spawn } = require("child_process");
 const path = require("path");
 const http = require("http");
@@ -93,6 +93,23 @@ function createWindow() {
     win.on("closed", () => { win = null; });
 }
 
+function buildMenu() {
+    const defaultMenu = Menu.getApplicationMenu();
+    const items = defaultMenu ? defaultMenu.items : [];
+
+    // Find or create the Edit submenu and append a Find item
+    const editEntry = items.find(i => i.role === "editmenu" || i.label === "Edit");
+    if (editEntry && editEntry.submenu) {
+        editEntry.submenu.append(new (require("electron").MenuItem)({ type: "separator" }));
+        editEntry.submenu.append(new (require("electron").MenuItem)({
+            label: "Find",
+            accelerator: "CmdOrCtrl+F",
+            click: () => { if (win) win.webContents.executeJavaScript("window.findOpen && window.findOpen()"); },
+        }));
+        Menu.setApplicationMenu(Menu.buildFromTemplate(items.map(i => i)));
+    }
+}
+
 // ── App lifecycle ─────────────────────────────────────────────────────────────
 
 app.whenReady().then(async () => {
@@ -107,6 +124,7 @@ app.whenReady().then(async () => {
     }
 
     createWindow();
+    buildMenu();
 
     app.on("activate", () => {
         if (BrowserWindow.getAllWindows().length === 0) createWindow();

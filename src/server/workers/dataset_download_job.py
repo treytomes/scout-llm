@@ -1,17 +1,19 @@
 import importlib
 import threading
 import requests
+from pathlib import Path
 from huggingface_hub import HfApi
-from datasets import load_dataset
+from datasets import load_dataset, Dataset
 
 import config
 from corpus.normalizers.dataset_normalizer import IDatasetNormalizer
 
 
 class DatasetDownloadJob:
-    def __init__(self, name: str, hf_dataset: str, normalizer_name: str):
+    def __init__(self, name: str, hf_dataset: str | None, normalizer_name: str, local_path: str | None = None):
         self.name = name
         self.hf_dataset = hf_dataset
+        self.local_path = local_path
         self.downloaded_bytes = 0
         self.total_bytes = 0
         self.running = False
@@ -39,22 +41,12 @@ class DatasetDownloadJob:
         raw_dir.mkdir(parents=True, exist_ok=True)
 
         try:
-            print(f"Loading HuggingFace dataset: {self.hf_dataset}")
-            ds = load_dataset(self.hf_dataset)
-
-            try:
-                info = HfApi().dataset_info(self.hf_dataset)
-                self.total_bytes = sum(
-                    s.size for s in info.siblings if s.size
-                )
-            except Exception:
-                self.total_bytes = 0
-
-            print(f"Saving raw dataset to {raw_dir}")
-            ds.save_to_disk(raw_dir)
+            if self.local_path:
+                self._load_local(raw_dir)
+            else:
+                self._load_huggingface(raw_dir)
 
             self._normalize()
-
             self.complete = True
 
         except Exception as e:
@@ -63,6 +55,34 @@ class DatasetDownloadJob:
 
         finally:
             self.running = False
+
+    def _load_huggingface(self, raw_dir: Path) -> None:
+        print(f"Loading HuggingFace dataset: {self.hf_dataset}")
+        ds = load_dataset(self.hf_dataset)
+
+        try:
+            info = HfApi().dataset_info(self.hf_dataset)
+            self.total_bytes = sum(
+                s.size for s in info.siblings if s.size
+            )
+        except Exception:
+            self.total_bytes = 0
+
+        print(f"Saving raw dataset to {raw_dir}")
+        ds.save_to_disk(raw_dir)
+
+    def _load_local(self, raw_dir: Path) -> None:
+        src = Path(self.local_path)
+        if not src.exists():
+            raise FileNotFoundError(f"Local file not found: {src}")
+
+        print(f"Loading local file: {src}")
+        text = src.read_text(encoding="utf-8", errors="replace")
+        self.total_bytes = src.stat().st_size
+
+        ds = Dataset.from_dict({"text": [text]})
+        print(f"Saving raw dataset to {raw_dir}")
+        ds.save_to_disk(raw_dir)
 
     def _normalize(self) -> None:
         from corpus.dataset_repository import DatasetRepository

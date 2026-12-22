@@ -19,6 +19,10 @@
         <select id="checkpointSelect"></select>
       </div>
       <div class="module-toggles" id="moduleToggles"></div>
+      <div class="memory-meter" id="memoryMeter" style="display:none">
+        <span class="memory-meter-label">Memory</span>
+        <span class="memory-meter-count" id="memoryMeterCount"></span>
+      </div>
       <details class="generation-settings" id="generationSettings">
         <summary>Generation</summary>
         <div class="gen-field">
@@ -44,11 +48,20 @@
     </div>
   </aside>
 
-  <main class="chat-panel" id="chatPanel">
-    <div class="no-conversation" id="noConversation">
-      Select or start a conversation.
+  <div class="chat-panel-wrapper">
+    <div class="find-bar" id="findBar">
+      <input class="find-bar-input" id="findInput" type="text" placeholder="Find in conversation…" autocomplete="off" spellcheck="false">
+      <span class="find-bar-count" id="findCount"></span>
+      <button class="find-bar-btn" id="findPrev" title="Previous (Shift+Enter)">↑</button>
+      <button class="find-bar-btn" id="findNext" title="Next (Enter)">↓</button>
+      <button class="find-bar-btn find-bar-close" id="findClose" title="Close (Escape)">✕</button>
     </div>
-  </main>
+    <main class="chat-panel" id="chatPanel">
+      <div class="no-conversation" id="noConversation">
+        Select or start a conversation.
+      </div>
+    </main>
+  </div>
 
 </div>
 

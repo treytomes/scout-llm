@@ -30,8 +30,8 @@ class DatasetDownloadJobManager:
     def start_download(self, name: str) -> None:
         info = self.repo.load_dataset_info(name)  # raises KeyError if unknown
 
-        if not info.hf_path:
-            raise ValueError(f"Dataset {name!r} has no hf_path and cannot be downloaded")
+        if not info.hf_path and not info.local_path:
+            raise ValueError(f"Dataset {name!r} has no hf_path or local_path and cannot be downloaded")
 
         if name in self.jobs and self.jobs[name].running:
             return
@@ -40,6 +40,7 @@ class DatasetDownloadJobManager:
             name=name,
             hf_dataset=info.hf_path,
             normalizer_name=info.normalizer,
+            local_path=info.local_path,
         )
         self.jobs[name] = job
         job.start()

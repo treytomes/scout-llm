@@ -111,6 +111,20 @@ def update_message(conversation_id: str, message_index: int, content: str) -> di
     return messages[message_index]
 
 
+def patch_message(conversation_id: str, message_index: int, **fields) -> dict | None:
+    """Merge arbitrary fields into a message without touching content."""
+    conv = get_conversation(conversation_id)
+    if conv is None:
+        return None
+    messages = conv.get("messages", [])
+    if message_index < 0 or message_index >= len(messages):
+        return None
+    messages[message_index].update(fields)
+    conv["updated_at"] = _now()
+    _conv_path(conversation_id).write_text(json.dumps(conv, indent=2), encoding="utf-8")
+    return messages[message_index]
+
+
 VALID_STATUSES = {"active", "full", "training", "locked"}
 
 

@@ -18,6 +18,7 @@ from routes import datasets
 from routes import tokenizer
 from routes import training
 from routes import chat
+from routes import memory_search
 
 
 app = FastAPI()
@@ -30,10 +31,18 @@ app.include_router(training.api_router)
 app.include_router(training.view_router)
 app.include_router(chat.api_router)
 app.include_router(chat.view_router)
+app.include_router(memory_search.api_router)
+app.include_router(memory_search.view_router)
 
 
 @app.get("/")
 def index():
+    return FileResponse(config.WEB_DIR / "chat.html")
+
+
+@app.get("/control-panel")
+@app.get("/control-panel/")
+def control_panel():
     return FileResponse(config.WEB_DIR / "index.html")
 
 

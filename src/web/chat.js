@@ -357,6 +357,7 @@ function startDreamPoll(conversationId) {
                     closeDreamModal();
                     await loadConversation(conversationId);
                     refreshSidebar();
+                    initMemoryMeter();
                 }, 1500);
             }
         }
@@ -407,6 +408,57 @@ function formatTimestamp(isoString) {
     } catch {
         return "";
     }
+}
+
+function appendRecollection(memory, beforeEl = null) {
+    const messages = document.getElementById("messages");
+
+    const empty = messages.querySelector(".empty-state");
+    if (empty) empty.remove();
+
+    const block = document.createElement("div");
+    block.className = "message recollection";
+
+    const label = document.createElement("div");
+    label.className = "recollection-label";
+    const sourceLink = document.createElement("a");
+    sourceLink.className = "recollection-source";
+    sourceLink.href = `/chat/?conversation=${encodeURIComponent(memory.conv_id)}`;
+    sourceLink.textContent = memory.conv_title;
+    sourceLink.title = "Open source conversation";
+    label.innerHTML = `<span>Recollection</span>`;
+    label.appendChild(sourceLink);
+
+    const pair = document.createElement("div");
+    pair.className = "recollection-pair";
+
+    const userTurn = document.createElement("div");
+    userTurn.className = "recollection-turn";
+    userTurn.innerHTML = `
+        <div class="recollection-turn-label">${escapeHtml(memory.anchor_user_name)}</div>
+        <div class="recollection-turn-user">${escapeHtml(memory.anchor_user_turn)}</div>
+    `;
+
+    const asstTurn = document.createElement("div");
+    asstTurn.className = "recollection-turn";
+    asstTurn.innerHTML = `
+        <div class="recollection-turn-label">Scout</div>
+        <div class="recollection-turn-assistant">${escapeHtml(memory.anchor_assistant_turn)}</div>
+    `;
+
+    pair.appendChild(userTurn);
+    pair.appendChild(asstTurn);
+    block.appendChild(label);
+    block.appendChild(pair);
+
+    if (beforeEl && beforeEl.parentNode === messages) {
+        messages.insertBefore(block, beforeEl);
+    } else {
+        messages.appendChild(block);
+    }
+    messages.scrollTop = messages.scrollHeight;
+
+    return block;
 }
 
 function appendMessage(role, content, streaming = false, timestamp = null, messageIndex = null, msgUserName = null) {
@@ -572,6 +624,10 @@ function renderMessages(messages, status = "active") {
     for (let i = 0; i < messages.length; i++) {
         const msg = messages[i];
         appendMessage(msg.role, msg.content, false, msg.timestamp, i, msg.user_name);
+        // Render persisted recollection after the user message that triggered it
+        if (msg.injected_memory) {
+            appendRecollection(msg.injected_memory);
+        }
     }
     updateTokenBar(messages);
 }
@@ -579,6 +635,7 @@ function renderMessages(messages, status = "active") {
 async function loadConversation(id) {
     activeConversationId = id;
     stopDreamPoll();
+    findClose();
 
     const conv = await apiGetConversation(id);
     if (!conv) return;
@@ -659,6 +716,11 @@ async function sendMessage() {
                 if (payload.done) {
                     bubble.classList.remove("streaming");
                     break;
+                }
+
+                if (payload.memory) {
+                    // Insert recollection block before the streaming bubble
+                    appendRecollection(payload.memory, bubble.closest(".message"));
                 }
 
                 if (payload.token) {
@@ -806,6 +868,185 @@ async function initCheckpointSelector() {
     });
 }
 
+// ── Find in conversation ──────────────────────────────────────────────────────
+
+const _find = {
+    matches: [],   // array of { node: Text, start: int, end: int, mark: Element }
+    current: -1,
+    query: "",
+};
+
+function findOpen() {
+    const bar = document.getElementById("findBar");
+    if (!bar) return;
+    bar.classList.add("visible");
+    const input = document.getElementById("findInput");
+    input.focus();
+    input.select();
+}
+window.findOpen = findOpen;
+
+function findClose() {
+    const bar = document.getElementById("findBar");
+    if (bar) bar.classList.remove("visible");
+    findClear();
+    document.getElementById("findInput").value = "";
+    document.getElementById("findCount").textContent = "";
+}
+
+function findClear() {
+    for (const m of _find.matches) {
+        const mark = m.mark;
+        if (mark && mark.parentNode) {
+            mark.parentNode.replaceChild(document.createTextNode(mark.textContent), mark);
+        }
+    }
+    // Normalize text nodes in messages container
+    const container = document.getElementById("messages");
+    if (container) container.normalize();
+    _find.matches = [];
+    _find.current = -1;
+    _find.query = "";
+}
+
+function findRun(query) {
+    findClear();
+    if (!query) {
+        document.getElementById("findCount").textContent = "";
+        document.getElementById("findInput").classList.remove("find-bar-no-match");
+        return;
+    }
+
+    _find.query = query;
+    const container = document.getElementById("messages");
+    if (!container) return;
+
+    const lower = query.toLowerCase();
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
+    const ranges = [];
+
+    let node;
+    while ((node = walker.nextNode())) {
+        const text = node.textContent;
+        const textLower = text.toLowerCase();
+        let pos = 0;
+        while (true) {
+            const idx = textLower.indexOf(lower, pos);
+            if (idx === -1) break;
+            ranges.push({ node, start: idx, end: idx + query.length });
+            pos = idx + 1;
+        }
+    }
+
+    // Wrap matches in <mark> elements — walk in reverse to preserve offsets
+    // Group by node first so we can process each node's ranges together
+    const byNode = new Map();
+    for (const r of ranges) {
+        if (!byNode.has(r.node)) byNode.set(r.node, []);
+        byNode.get(r.node).push(r);
+    }
+
+    for (const [textNode, nodeRanges] of byNode) {
+        // Sort descending by start so splitting doesn't shift offsets
+        nodeRanges.sort((a, b) => b.start - a.start);
+        let current = textNode;
+        for (const r of nodeRanges) {
+            const after = current.splitText(r.end);
+            const matched = current.splitText(r.start);
+            const mark = document.createElement("mark");
+            mark.className = "find-highlight";
+            matched.parentNode.replaceChild(mark, matched);
+            mark.appendChild(matched);
+            _find.matches.unshift({ node: matched, start: r.start, end: r.end, mark });
+            current = after;
+        }
+    }
+
+    const input = document.getElementById("findInput");
+    if (_find.matches.length === 0) {
+        input.classList.add("find-bar-no-match");
+        document.getElementById("findCount").textContent = "No results";
+        return;
+    }
+
+    input.classList.remove("find-bar-no-match");
+    findGoTo(0);
+}
+
+function findGoTo(index) {
+    if (_find.matches.length === 0) return;
+    const clamped = ((index % _find.matches.length) + _find.matches.length) % _find.matches.length;
+
+    if (_find.current >= 0 && _find.matches[_find.current]) {
+        _find.matches[_find.current].mark.classList.remove("find-current");
+    }
+
+    _find.current = clamped;
+    const m = _find.matches[clamped];
+    m.mark.classList.add("find-current");
+    m.mark.scrollIntoView({ block: "center", behavior: "smooth" });
+
+    const total = _find.matches.length;
+    document.getElementById("findCount").textContent = `${clamped + 1}/${total}`;
+}
+
+function initFindBar() {
+    const input = document.getElementById("findInput");
+    const prevBtn = document.getElementById("findPrev");
+    const nextBtn = document.getElementById("findNext");
+    const closeBtn = document.getElementById("findClose");
+
+    let debounceTimer = null;
+    input.addEventListener("input", () => {
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => findRun(input.value.trim()), 120);
+    });
+
+    input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            if (e.shiftKey) findGoTo(_find.current - 1);
+            else findGoTo(_find.current + 1);
+        } else if (e.key === "Escape") {
+            findClose();
+        }
+    });
+
+    prevBtn.addEventListener("click", () => findGoTo(_find.current - 1));
+    nextBtn.addEventListener("click", () => findGoTo(_find.current + 1));
+    closeBtn.addEventListener("click", findClose);
+
+    document.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "f") {
+            e.preventDefault();
+            findOpen();
+        }
+    });
+}
+
+// ── LoRA memory meter ────────────────────────────────────────────────────────
+
+async function initMemoryMeter() {
+    let data;
+    try {
+        const res = await fetch("/api/chat/lora-memory");
+        if (!res.ok) return;
+        data = await res.json();
+    } catch { return; }
+
+    const meter = document.getElementById("memoryMeter");
+    const count = document.getElementById("memoryMeterCount");
+
+    if (!data) return;
+
+    meter.style.display = "";
+    const n = data.total_merged;
+    count.textContent = n === 1 ? "1 conversation" : `${n} conversations`;
+    count.title = n === 0
+        ? "No conversations merged into memory yet"
+        : `${n} dream cycle${n === 1 ? "" : "s"} folded into Scout's base memory`;
+}
+
 // ── Init ─────────────────────────────────────────────────────────────────────
 
 document.getElementById("newConvBtn").addEventListener("click", async () => {
@@ -818,7 +1059,8 @@ document.getElementById("newConvBtn").addEventListener("click", async () => {
     document.getElementById("msgInput").focus();
 });
 
-await Promise.all([initCheckpointSelector(), initGenerationSettings()]);
+initFindBar();
+await Promise.all([initCheckpointSelector(), initGenerationSettings(), initMemoryMeter()]);
 
 const params = new URLSearchParams(window.location.search);
 const deepLinkId = params.get("conversation");

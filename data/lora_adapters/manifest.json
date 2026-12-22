@@ -1,0 +1,40 @@
+{
+  "adapters": [],
+  "merge_log": [
+    {
+      "note": "merged 1 adapter (token_weight=1283, decay=0.9)",
+      "conversation_id": "3026214e-123c-43f1-a0c4-6c8ece17bf46",
+      "title": "How have you been feeling Scout?"
+    },
+    {
+      "note": "merged 1 adapter (token_weight=1029, decay=0.9)",
+      "conversation_id": "0b81b76f-02ea-462e-a177-13052109fe18",
+      "title": "Who are you?"
+    },
+    {
+      "note": "merged 1 adapter (token_weight=1034, decay=0.9)",
+      "conversation_id": "b3887f6b-b3be-4ac2-a30b-40befd06aabd"
+    },
+    {
+      "merged_at": "2026-04-29T20:58:23.126488+00:00",
+      "count": 1,
+      "note": "merged 1 adapters (weighted avg, total_weight=1010, decay=0.9)"
+    },
+    {
+      "merged_at": "2026-04-29T21:40:52.969522+00:00",
+      "count": 1,
+      "note": "merged 1 adapters (weighted avg, total_weight=1058, decay=0.9)"
+    },
+    {
+      "merged_at": "2026-04-30T02:09:50.951757+00:00",
+      "count": 1,
+      "note": "merged 1 adapters (weighted avg, total_weight=1065, decay=0.9)"
+    },
+    {
+      "merged_at": "2026-04-30T12:22:12.337796+00:00",
+      "count": 1,
+      "note": "merged 1 adapters (weighted avg, total_weight=1091, decay=0.9)"
+    }
+  ],
+  "total_merged": 7
+}

@@ -105,6 +105,33 @@ body {
   height: 13px;
 }
 
+/* ── LoRA memory meter ── */
+
+.memory-meter {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+}
+
+.memory-meter-label {
+  font-size: 11px;
+  color: var(--text-muted, #888);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.memory-meter-count {
+  font-size: 11px;
+  color: var(--text-muted, #888);
+  flex-shrink: 0;
+  text-align: right;
+}
+
 .module-toggle-row label {
   font-size: 12px;
   color: var(--text);
@@ -265,6 +292,14 @@ body {
 }
 
 /* ── Chat panel ── */
+
+.chat-panel-wrapper {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+}
 
 .chat-panel {
   flex: 1;
@@ -793,4 +828,149 @@ body {
   font-size: 13px;
   color: var(--muted);
   font-style: italic;
+}
+/* ── Find bar ── */
+
+.find-bar {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.find-bar.visible {
+  display: flex;
+}
+
+.find-bar-input {
+  flex: 1;
+  min-width: 0;
+  max-width: 320px;
+  padding: 4px 8px;
+  font-size: 13px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  outline: none;
+}
+
+.find-bar-input:focus {
+  border-color: var(--primary, #4a9eff);
+}
+
+.find-bar-input.find-bar-no-match {
+  border-color: #c0392b;
+  background: rgba(192, 57, 43, 0.08);
+}
+
+.find-bar-count {
+  font-size: 12px;
+  color: var(--text-muted, #888);
+  min-width: 56px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.find-bar-btn {
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--text-muted, #888);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 13px;
+  cursor: pointer;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.find-bar-btn:hover {
+  color: var(--text);
+  border-color: var(--text-muted);
+}
+
+.find-bar-close {
+  margin-left: auto;
+}
+
+mark.find-highlight {
+  background: rgba(255, 213, 79, 0.45);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+mark.find-highlight.find-current {
+  background: rgba(255, 152, 0, 0.7);
+  outline: 1px solid rgba(255, 152, 0, 0.9);
+}
+
+/* ── Memory recollection block ── */
+
+.message.recollection {
+  align-self: flex-start;
+  align-items: flex-start;
+  max-width: 640px;
+  opacity: 0.72;
+}
+
+.recollection-label {
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  margin-bottom: 4px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.recollection-source {
+  font-size: 10px;
+  color: var(--muted);
+  opacity: 0.7;
+  font-style: italic;
+  text-transform: none;
+  letter-spacing: 0;
+  text-decoration: none;
+}
+
+.recollection-source:hover {
+  color: var(--primary);
+  opacity: 1;
+  text-decoration: underline;
+}
+
+.recollection-pair {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-left: 2px solid rgba(245, 158, 11, 0.35);
+  padding-left: 12px;
+}
+
+.recollection-turn {
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.recollection-turn-label {
+  font-size: 10px;
+  color: rgba(245, 158, 11, 0.6);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 2px;
+}
+
+.recollection-turn-user {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.recollection-turn-assistant {
+  color: var(--text);
+  opacity: 0.8;
 }
