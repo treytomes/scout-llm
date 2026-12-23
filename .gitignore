@@ -19,3 +19,6 @@ electron/node_modules
 torchsharp/**/bin/
 torchsharp/**/obj/
 data/port/
+# SDD test reports
+.test-results/
+.coverage
