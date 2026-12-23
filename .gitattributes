@@ -1,0 +1,6 @@
+
+.githooks/* text eol=lf
+
+.opencode/skills/sdd/scripts/* text eol=lf
+
+scripts/test-all.sh text eol=lf

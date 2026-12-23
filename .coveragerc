@@ -1,0 +1,8 @@
+[run]
+source =
+    src/server
+    src/cdk
+omit =
+    */tests/*
+[report]
+show_missing = True

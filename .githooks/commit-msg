@@ -1,0 +1,10 @@
+#!/bin/sh
+# Every authored commit subject references a GitHub issue, e.g. #142 R-2: ...
+subject=$(head -n 1 "$1")
+case "$subject" in
+  'Merge branch '*|'Merge pull request '*|'Merge remote-tracking branch '*|'Revert "'*) exit 0 ;;
+esac
+if ! printf '%s\n' "$subject" | grep -qE '(^|[^[:alnum:]_/.-])([[:alnum:]_.-]+/[[:alnum:]_.-]+)?#[1-9][0-9]*([^[:alnum:]_]|$)'; then
+  echo "commit-msg: subject must reference a GitHub issue (e.g. #142): $subject" >&2
+  exit 1
+fi
