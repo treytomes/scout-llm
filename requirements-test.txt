@@ -1,4 +1,4 @@
-# Unit-test dependencies only; no SageMaker deployment stack.
+# Unit-test dependencies only.
 pytest==8.4.2
 coverage>=7.10,<8
 datasets
@@ -8,6 +8,4 @@ python-dotenv
 rich
 transformers
 requests
-aws-cdk-lib>=2.245.0,<3.0.0
-constructs>=10.5.0,<11.0.0
 torch==2.5.1

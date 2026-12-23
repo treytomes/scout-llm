@@ -26,6 +26,19 @@ To stop the server, press `Ctrl+C`.
 
 ---
 
+## Local operation and retired tooling
+
+Run `python src/monitoring/check_scout_status.py` to read the latest training CSV
+and count local TinyStories dialogue files. It needs no cloud credentials.
+Use `src/monitoring/monitor_training.py` for local training monitoring and the
+Ollama workflows below for dialogue generation and scoring.
+
+As of 2026-12-23, Scout no longer ships `src/cdk/`, `src/launch_training_remote.py`,
+`src/server/train_sagemaker.py`, `src/monitoring/check_aws_token.py` or
+`src/monitoring/check_aws_costs.py`. Check external jobs for those paths before
+relying on them. Removing source does **not** change schedules or delete deployed
+AWS resources; existing resources may still incur costs.
+
 ## Local Ollama workflows
 
 From the repository root on rojo, choose an **installed chat model**. Scout does not

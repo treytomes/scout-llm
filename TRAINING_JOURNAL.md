@@ -28,6 +28,8 @@ The v1 lesson: 150,000+ steps on Victorian novels created a third-person narrati
 
 **Key implementation note**: `load_checkpoint()` strips `rope_cos`/`rope_sin` buffers before loading, so block size can be changed without retraining from scratch.
 
+> 2026-12-23 status: The cloud option in the original infrastructure note below is historical. Scout now supports local training only in this repository.
+
 **Infrastructure**: Training runs locally on CPU. SageMaker (ml.g5.2xlarge) available for GPU runs when needed, gated by cost budget under the `digital-dev` AWS profile.
 
 ---

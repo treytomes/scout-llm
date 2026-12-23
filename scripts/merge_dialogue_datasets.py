@@ -110,7 +110,7 @@ def main():
         return
 
     if not friction_rows:
-        print("ERROR: scout_dialogue_friction is empty. Run generate_friction_dialogue.py first.")
+        print("ERROR: scout_dialogue_friction is empty. Run python scripts/generate_friction_dialogue.py --model YOUR_MODEL first.")
         return
 
     merged = calm_rows + friction_rows
