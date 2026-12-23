@@ -33,12 +33,13 @@ The ambition is curiosity, emotional presence, and moral seriousness. These are 
 
 ### 3. The developmental architecture — 2 minutes
 
-`tokens → shared embedding → router → transformer module(s) → shared output head`
+`tokens → shared embedding → sequential transformer modules → shared output head`
 
 - Module 0: language bootstrapping on TinyStories.
 - Module 1: conversational voice.
 - Later reflective and inner-voice stages are planned.
-- Freezing earlier modules is intended to preserve their learned weights. It does not by itself guarantee unchanged behavior of the whole routed model.
+- The router is retained but dormant; enabled modules execute sequentially, not as mixture-of-experts routing.
+- Freezing earlier modules preserves their learned weights. It does not by itself guarantee unchanged behavior of the whole model.
 - Fixed Mistral tokenizer and 512-dimensional embeddings provide continuity between stages.
 
 Use [the architecture diagram](../assets/scout_modular_architecture.svg).
@@ -82,7 +83,7 @@ This example shows the complete named-participant chat pipeline and first-person
 
 **Why not fine-tune a large existing model?** That is a useful alternative, but Scout explores staged development in a small model whose training and architecture we control.
 
-**Does freezing eliminate forgetting?** It preserves frozen weights. Routing changes and shared components can still change overall behavior; that needs testing.
+**Does freezing eliminate forgetting?** It preserves frozen weights. Upper modules and any unfrozen shared components can still change overall behavior; that needs testing.
 
 **How do you measure progress?** Training/validation loss plus repeated qualitative prompts and targeted behavioral evaluations. Loss alone doesn't measure character or presence.
 
