@@ -29,7 +29,7 @@ jobs:
         run: |
           if [ -f .test-results/coverage.json ]; then
             python -m coverage report >> "$GITHUB_STEP_SUMMARY"
-            echo 'Merged Python line coverage; target 80%, not yet a gate. Shell/C#/frontend coverage unmeasured.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Merged Python line coverage; target 80%, not yet a gate. Shell/frontend coverage unmeasured.' >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v4
         if: always()

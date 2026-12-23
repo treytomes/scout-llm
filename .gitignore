@@ -15,9 +15,7 @@ data/conversations/**/*
 data/sample_normalize/**/*
 electron/node_modules
 
-# C# / TorchSharp port (see TORCHSHARP.md)
-torchsharp/**/bin/
-torchsharp/**/obj/
+# Keep local checkpoint export bundles out of Git
 data/port/
 # SDD test reports
 .test-results/

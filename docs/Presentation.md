@@ -50,7 +50,7 @@ Use [the architecture diagram](../assets/scout_modular_architecture.svg).
 - Training dashboard with loss curves and checkpoint selection.
 - Chat with named participants, streamed responses, and saved conversations.
 - LoRA-based conversational memory and dream-cycle mechanisms exist as experimental features; don't claim proven long-term retention without evaluation.
-- A TorchSharp implementation is additional engineering work, not the basis of the Python demo.
+- The demo uses the Python implementation in this checkout.
 
 ### 5. Meet Scout — 2 minutes
 

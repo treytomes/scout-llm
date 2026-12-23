@@ -8,6 +8,10 @@ The goal is not a capable assistant. The goal is a model with genuine interiorit
 
 ---
 
+## .NET port
+
+The [TorchSharp branch](https://github.com/treytomes/scout-llm/tree/feature/dotnet) preserves both C# projects (`Scout` and `ScoutV0`), their guide, and the Python checkpoint and comparison tools.
+
 ## Setup
 
 **Requirements**: Python 3.10+
