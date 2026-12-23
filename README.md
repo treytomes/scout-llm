@@ -26,6 +26,70 @@ To stop the server, press `Ctrl+C`.
 
 ---
 
+## Local operation and retired tooling
+
+Run `python src/monitoring/check_scout_status.py` to read the latest training CSV
+and count local TinyStories dialogue files. It needs no cloud credentials.
+Use `src/monitoring/monitor_training.py` for local training monitoring and the
+Ollama workflows below for dialogue generation and scoring.
+
+As of 2026-12-23, Scout no longer ships `src/cdk/`, `src/launch_training_remote.py`,
+`src/server/train_sagemaker.py`, `src/monitoring/check_aws_token.py` or
+`src/monitoring/check_aws_costs.py`. Check external jobs for those paths before
+relying on them. Removing source does **not** change schedules or delete deployed
+AWS resources; existing resources may still incur costs.
+
+## Local Ollama workflows
+
+From the repository root on rojo, choose an **installed chat model**. Scout does not
+choose or pull one. Use `--model NAME` or set `SCOUT_OLLAMA_MODEL`. `--ollama-url`
+overrides `SCOUT_OLLAMA_URL` (default `http://127.0.0.1:11434`). Explicit flags
+win; a blank model is invalid. Use a trusted endpoint: prompts can include local
+project files and conversation history. There is no AWS fallback. Remove `--profile`
+from old commands and replace calibration's `--model-id` with `--model`.
+
+```bash
+export SCOUT_OLLAMA_MODEL='your-installed-chat-model'
+python scripts/generate_scout_dialogue.py --num 3 --dry-run
+python scripts/generate_friction_dialogue.py --num 3 --dry-run
+python src/generate_tinystories_dialogue.py --num-stories 3
+python scripts/voice_calibration_train.py --regex-only --dry-run
+```
+
+- **Scout and friction:** `--dry-run` still generates; it does not save. Normal runs
+  resume from existing rows and checkpoint/register the `train` split with a `text`
+  column, `[Trey]`/`[Scout]` turns and EOS under `data/datasets/<name>/raw`.
+- **TinyStories:** requires local stories. It writes numbered text files with
+  temperature comments under `data/corpus/tinystories_dialogue` by default.
+  Existing files are skipped unless you pass `--no-skip`. There is no dry run or
+  dataset registration. Failed or empty generations do not produce new dialogues.
+- **Voice calibration:** `--regex-only` replaces `--no-bedrock`. Omit it to use
+  Ollama for missing scores. `--concurrency` accepts only `1`. Dry runs skip
+  training but can update `voice_scores.json`. Each row index maps to `score`
+  and `reason`; new entries also record `provider` (`regex` or `ollama`), with
+  `model` only for Ollama. Failed or invalid judgments visibly fall back to regex.
+  Both modes reuse finite scores in [1, 10] from regex or legacy entries (unknown
+  provenance). Only model mode reuses Ollama scores, and only for the exact model.
+  A complete eligible legacy/regex cache needs no model. Otherwise model mode
+  needs a model before scoring or writing. `--no-cache` rescores selected rows
+  without discarding unrelated rows; combine it with `--regex-only` to rescore offline.
+- **Conversation:** run `python src/conversation/claude_speaker.py --log PATH`
+  alongside `python src/conversation/conversation.py --log PATH` and the existing
+  Scout speaker. `Claude` is the legacy participant label for log compatibility,
+  not a claim that the local model is Anthropic Claude. Failed calls append no turn.
+  The orchestrator's `--response-timeout` defaults to 660 seconds. If you raise
+  speaker `--timeout`, set a longer response window allowing for polling and shutdown.
+
+**Timing on Linux:** `--timeout` defaults to 600 finite positive seconds per call,
+including lock wait, cold model load and the full HTTP response. The five tools
+serialize client operations via `/home/trey/.cache/scout-llm/ollama.lock`; do not
+remove it between runs. On expiry the client kills and reaps its transport helper
+before releasing the lock, discarding late results. The offline timing test allows
+250 ms of scheduling and shutdown overhead, not extra generation time. This does
+not cancel inference already running on the server or serialize unrelated clients.
+
+---
+
 ## Web Interface
 
 Scout's web interface has four sections accessible from the navigation bar.

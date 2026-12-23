@@ -17,6 +17,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from server.ai_clients.ollama_client import positive_seconds
+
 from conversation_log import (
     SPEAKERS,
     read_turns,
@@ -27,19 +30,21 @@ from conversation_log import (
 )
 
 AUTOMATED_SPEAKERS = {"Scout", "Claude"}
-RESPONSE_TIMEOUT = 120   # seconds to wait for automated speaker
+RESPONSE_TIMEOUT = 660   # seconds to wait for automated speaker
 POLL_INTERVAL = 1.0
 
 
-def wait_for_response(log_path: Path, speaker: str, turns_before: int) -> str | None:
+def wait_for_response(
+    log_path: Path, speaker: str, turns_before: int, timeout: float = RESPONSE_TIMEOUT
+) -> str | None:
     """Wait until the automated speaker has written their turn."""
-    deadline = time.time() + RESPONSE_TIMEOUT
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         turns = read_turns(log_path)
         spoken = [t for t in turns if t.get("speaker") == speaker]
         if len(spoken) > sum(1 for t in turns[:turns_before] if t.get("speaker") == speaker):
             return spoken[-1]["text"]
-        time.sleep(POLL_INTERVAL)
+        time.sleep(min(POLL_INTERVAL, max(0, deadline - time.monotonic())))
     return None
 
 
@@ -59,6 +64,12 @@ def main():
                         help="Turn order as comma-separated names (default: Trey,Scout,Claude)")
     parser.add_argument("--resume", action="store_true",
                         help="Resume an existing conversation from the log")
+    parser.add_argument(
+        "--response-timeout", type=positive_seconds, default=RESPONSE_TIMEOUT,
+        help="Seconds to wait for an automated speaker (default: %(default)s). "
+             "If you raise the Ollama speaker's --timeout, set this higher still "
+             "to allow for polling and transport shutdown.",
+    )
     args = parser.parse_args()
 
     log_path = Path(args.log)
@@ -92,9 +103,9 @@ def main():
                 print(f"[Signaling {speaker}...]")
                 append_signal(log_path, speaker)
 
-                response = wait_for_response(log_path, speaker, turns_before)
+                response = wait_for_response(log_path, speaker, turns_before, args.response_timeout)
                 if response is None:
-                    print(f"[{speaker} did not respond within {RESPONSE_TIMEOUT}s — skipping turn]")
+                    print(f"[{speaker} did not respond within {args.response_timeout}s — skipping turn]")
                 else:
                     print(f"\n[{speaker}] {response}\n")
 

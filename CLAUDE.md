@@ -309,6 +309,8 @@ This section documents the first iteration of Scout for reference. Technical app
 
 ### v1 Novel Transformation Pipeline
 
+> 2026-12-23: Historical v1 procedure only. The cloud steps below are retired, not instructions for current Scout runs. See [local operation](README.md#local-operation-and-retired-tooling).
+
 When novels dominated the training signal with third-person narration, v1 transformed them into first-person reflective prose:
 
 1. **Split novels** into chapter files (`split_chapters.py`), skipping <100 words

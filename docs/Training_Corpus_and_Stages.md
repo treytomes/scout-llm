@@ -51,7 +51,7 @@ Presence checks mainly test whether directories exist, not whether data is valid
 
 `TinyStoriesNormalizer` accepts all rows and copies `text` to `chunk`; it does not add EOS. `ScoutDialogueNormalizer` rejects empty text but otherwise passes it through unchanged. Generation scripts therefore bear responsibility for speaker format, length, and termination. The common tokenizer comment that normalizers embed `</s>` is not true of every normalizer.
 
-`scripts/generate_scout_dialogue.py` and `generate_friction_dialogue.py` use a teacher prompt describing the intended voice, situation seeds, and Bedrock calls. A teacher system prompt shapes **training data**; that is different from imposing a persona system prompt on Scout at inference. Random seed 42 controls local selection, not guaranteed reproducibility of remote generation.
+`scripts/generate_scout_dialogue.py` and `generate_friction_dialogue.py` use a teacher prompt describing the intended voice, situation seeds, and [local Ollama calls](../README.md#local-ollama-workflows). A teacher system prompt shapes **training data**; that is different from imposing a persona system prompt on Scout at inference. Random seed 42 controls local selection, not guaranteed reproducibility of remote generation.
 
 ### SODA
 

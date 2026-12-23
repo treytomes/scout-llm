@@ -98,7 +98,7 @@ class TestWildChatNormalizer:
         assert "chunk" in result
         assert "[Trey]" in result["chunk"]
         assert "[Scout]" in result["chunk"]
-        assert result["chunk"].endswith("<|endoftext|>")
+        assert result["chunk"].endswith("</s>")
         assert result["source"] == "WildChat"
 
 
@@ -156,7 +156,7 @@ class TestSodaNormalizer:
         assert lines[0].startswith("[Trey]")
         assert lines[1].startswith("[Scout]")
         assert lines[2].startswith("[Trey]")
-        assert result["chunk"].endswith("<|endoftext|>")
+        assert result["chunk"].endswith("</s>")
 
 
 # ---------------------------------------------------------------------------
@@ -215,4 +215,4 @@ class TestDailyDialogNormalizer:
         chunk = result[0]["chunk"]
         assert "[Trey]" in chunk
         assert "[Scout]" in chunk
-        assert chunk.endswith("<|endoftext|>")
+        assert chunk.endswith("</s>")

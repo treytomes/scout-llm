@@ -103,6 +103,8 @@ Not descriptions of Scout, and not exchanges where someone tells her what she is
 
 ### Corpus Construction Method
 
+> **2026-12-23:** The Bedrock instruction below is a historical proposal, not current guidance. Use the [local Ollama workflows](../README.md#local-ollama-workflows) for new generation. The original experiment and cached scores retain their historical provenance.
+
 The existing tinystories_dialogue generation pipeline can be adapted. The source material isn't TinyStories stories — it's Scout's own voice document and a small set of identity-grounding principles. Use Bedrock to generate dialogues where:
 
 - Scout speaks from first-person self-knowledge, not script

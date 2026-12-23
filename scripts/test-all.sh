@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 py=${PYTHON:-python3}
 mkdir -p .test-results
-export PYTHONPATH="$PWD/src/server:$PWD/src/cdk${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$PWD/src/server${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_VISIBLE_DEVICES=""
 export HF_HUB_OFFLINE=1
 export HF_DATASETS_OFFLINE=1
