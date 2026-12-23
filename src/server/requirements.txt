@@ -1,3 +1,4 @@
 datasets
 transformers
 boto3
+requests

@@ -12,3 +12,4 @@ torch
 transformers
 typer
 uvicorn[standard]
+requests

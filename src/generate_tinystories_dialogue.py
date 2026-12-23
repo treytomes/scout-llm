@@ -15,7 +15,7 @@ Architecture motivation:
 - Prevents "morally deep answer" problem from v1
 
 Generation approach:
-- Use Claude (this conversation's model) as teacher
+- Use the selected local Ollama model as teacher
 - Anchor on scout_voice.txt for register/tone
 - Emphasize genuine two-way dialogue with mutual noticing
 - Keep conversations concrete and simple (matching TinyStories register)
@@ -31,30 +31,25 @@ Output format:
 [Scout] Because she's thinking beyond herself. The needle is sharp, difficult to play with, but she sees that her mom could use it to fix something. That's a kind of attention I want to understand better.
 """
 
-import json
-import os
+import argparse
 import sys
 import time
 import random
 from pathlib import Path
-from datetime import datetime, timezone
 from datasets import load_from_disk
-import boto3
 from dotenv import load_dotenv
 from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
 from rich.console import Console
 
-# Import token checker
-sys.path.insert(0, str(Path(__file__).parent / "monitoring"))
-from check_aws_token import check_token_expiration
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from server.ai_clients.ollama_client import OllamaClient, OllamaError, add_ollama_args, resolve_options
 
 load_dotenv(Path(__file__).parent.parent / ".env")
-AWS_PROFILE = os.getenv("AWS_PROFILE", "digital-dev")
 
 console = Console()
 
 # Load voice document
-VOICE_PATH = Path("data/voice/scout_voice.txt")
+VOICE_PATH = Path(__file__).resolve().parents[1] / "data/voice/scout_voice.txt"
 VOICE_TEXT = VOICE_PATH.read_text()
 
 # System prompt for generation
@@ -113,30 +108,11 @@ USER_PROMPT_TEMPLATE = """Story:
 Generate the conversation now."""
 
 
-def generate_dialogue(bedrock_client, story, temperature=0.85):
-    """Generate a single conversation about a TinyStories narrative using AWS Bedrock converse API."""
-
+def generate_dialogue(client, story, temperature=0.85):
+    """Generate a single conversation about a TinyStories narrative."""
     try:
-        response = bedrock_client.converse(
-            modelId="arn:aws:bedrock:us-east-1:456088019014:inference-profile/us.anthropic.claude-sonnet-4-6",
-            messages=[{
-                "role": "user",
-                "content": [{
-                    "text": USER_PROMPT_TEMPLATE.format(story=story)
-                }]
-            }],
-            system=[{
-                "text": SYSTEM_PROMPT
-            }],
-            inferenceConfig={
-                "maxTokens": 2000,
-                "temperature": temperature
-            }
-        )
-
-        return response['output']['message']['content'][0]['text'].strip()
-
-    except Exception as e:
+        return client.chat(SYSTEM_PROMPT, USER_PROMPT_TEMPLATE.format(story=story), temperature, 2000)
+    except OllamaError as e:
         console.log(f"[red]Generation error: {e}")
         return None
 
@@ -168,7 +144,8 @@ def generate_corpus(
     temp_distribution=(0.7, 0.85, 1.0),
     temp_weights=(0.3, 0.4, 0.3),
     skip_existing=True,
-    profile_name=AWS_PROFILE
+    *,
+    client,
 ):
     """Generate dialogue corpus from TinyStories dataset.
 
@@ -178,7 +155,7 @@ def generate_corpus(
         temp_distribution: Temperature values to sample from
         temp_weights: Probability weights for each temperature
         skip_existing: Skip already-generated dialogues
-        profile_name: AWS profile name for Bedrock access
+        client: Configured Ollama client
     """
 
     output_path = Path(output_dir)
@@ -194,26 +171,6 @@ def generate_corpus(
     console.log(f"Loaded {len(stories)} stories")
     console.log(f"Output directory: {output_path}")
     console.log(f"Temperature distribution: {list(zip(temp_distribution, temp_weights))}")
-
-    # Check AWS SSO token before starting
-    token_status = check_token_expiration(profile_name, warn_hours=2)
-    if "error" in token_status:
-        console.log(f"[yellow]Warning: Could not verify AWS token: {token_status['error']}")
-    elif token_status["expired"]:
-        console.log(f"[red]❌ AWS SSO token has EXPIRED!")
-        console.log(f"[red]Run: aws sso login --profile {profile_name}")
-        return
-    elif token_status["needs_refresh"]:
-        hours = token_status["hours_remaining"]
-        console.log(f"[yellow]⚠️  AWS SSO token expires in {hours:.1f} hours")
-        console.log(f"[yellow]Consider refreshing: aws sso login --profile {profile_name}")
-    else:
-        hours = token_status["hours_remaining"]
-        console.log(f"[green]✓ AWS SSO token valid for {hours:.1f} hours")
-
-    # Initialize AWS Bedrock client
-    session = boto3.Session(profile_name=profile_name)
-    bedrock_client = session.client('bedrock-runtime', region_name='us-east-1')
 
     generated = 0
     skipped = 0
@@ -242,7 +199,7 @@ def generate_corpus(
             temperature = random.choices(temp_distribution, weights=temp_weights)[0]
 
             # Generate
-            dialogue = generate_dialogue(bedrock_client, story, temperature)
+            dialogue = generate_dialogue(client, story, temperature)
 
             if dialogue and validate_dialogue(dialogue):
                 # Save with metadata comment at top
@@ -267,20 +224,21 @@ def generate_corpus(
     console.log(f"Failed: {failed}")
 
 
-if __name__ == "__main__":
-    import argparse
-
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", "-o", default="data/corpus/tinystories_dialogue",
                        help="Output directory for generated dialogues")
     parser.add_argument("--num-stories", "-n", type=int, default=1000,
                        help="Number of stories to process")
-    parser.add_argument("--profile", "-p", default=AWS_PROFILE,
-                       help="AWS profile name for Bedrock access")
+    add_ollama_args(parser)
     parser.add_argument("--no-skip", action="store_true",
                        help="Regenerate existing dialogues")
 
     args = parser.parse_args()
+    try:
+        options = resolve_options(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # Temperature distribution: 30% focused (0.7), 40% balanced (0.85), 30% exploratory (1.0)
     generate_corpus(
@@ -289,5 +247,9 @@ if __name__ == "__main__":
         temp_distribution=(0.7, 0.85, 1.0),
         temp_weights=(0.3, 0.4, 0.3),
         skip_existing=not args.no_skip,
-        profile_name=args.profile
+        client=OllamaClient(options),
     )
+
+
+if __name__ == "__main__":
+    main()

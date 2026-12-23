@@ -46,13 +46,13 @@ Output dataset: scout_dialogue_friction
 
 Usage:
     # Generate 75 friction dialogues:
-    python scripts/generate_friction_dialogue.py --num 75 --profile branch-dev
+    python scripts/generate_friction_dialogue.py --num 75 --model YOUR_MODEL
 
     # Preview without saving:
-    python scripts/generate_friction_dialogue.py --num 3 --dry-run --profile branch-dev
+    python scripts/generate_friction_dialogue.py --num 3 --dry-run --model YOUR_MODEL
 
     # Resume from a prior run:
-    python scripts/generate_friction_dialogue.py --num 75 --profile branch-dev
+    python scripts/generate_friction_dialogue.py --num 75 --model YOUR_MODEL
     (already-generated rows are loaded and skipped)
 """
 
@@ -64,15 +64,15 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.parent
-sys.path.insert(0, str(PROJECT_ROOT / "src" / "server"))
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from server.ai_clients.ollama_client import OllamaClient, OllamaError, add_ollama_args, resolve_options
 
 DATASET_NAME = "scout_dialogue_friction"
 DATASETS_JSON = PROJECT_ROOT / "data" / "datasets" / "datasets.json"
 VOICE_PATH = PROJECT_ROOT / "data" / "voice" / "scout_voice.txt"
 VOICE_TEXT = VOICE_PATH.read_text(encoding="utf-8") if VOICE_PATH.exists() else ""
 OUTPUT_DIR = PROJECT_ROOT / "data" / "datasets" / DATASET_NAME / "raw"
-
-MODEL_ID = "arn:aws:bedrock:us-east-1:149536473417:inference-profile/us.anthropic.claude-sonnet-4-6"
 
 
 # ── System prompt ──────────────────────────────────────────────────────────────
@@ -213,25 +213,13 @@ FRICTION_SEEDS = [
 
 # ── Generation ─────────────────────────────────────────────────────────────────
 
-def make_bedrock_client(profile: str):
-    import boto3
-    session = boto3.Session(profile_name=profile)
-    return session.client("bedrock-runtime", region_name="us-east-1")
-
-
 def generate_dialogue(client, situation: str, temperature: float = 0.85) -> str | None:
     user_prompt = f"""Situation: {situation}
 
 Generate the conversation now."""
     try:
-        response = client.converse(
-            modelId=MODEL_ID,
-            messages=[{"role": "user", "content": [{"text": user_prompt}]}],
-            system=[{"text": SYSTEM_PROMPT}],
-            inferenceConfig={"maxTokens": 2000, "temperature": temperature},
-        )
-        return response["output"]["message"]["content"][0]["text"].strip()
-    except Exception as e:
+        return client.chat(SYSTEM_PROMPT, user_prompt, temperature, 2000)
+    except OllamaError as e:
         print(f"  Generation error: {e}")
         return None
 
@@ -309,15 +297,18 @@ def main():
     )
     parser.add_argument("--num", "-n", type=int, default=75,
                         help="Number of dialogues to generate (default: 75)")
-    parser.add_argument("--profile", "-p", type=str, default="branch-dev",
-                        help="AWS profile for Bedrock (default: branch-dev)")
+    add_ollama_args(parser)
     parser.add_argument("--dry-run", action="store_true",
-                        help="Generate and print without saving")
+                        help="Generate through Ollama and print without saving")
     parser.add_argument("--temperature", type=float, default=None,
                         help="Fixed temperature (default: random 0.75–0.95 per dialogue)")
     parser.add_argument("--seed", type=int, default=42,
                         help="Random seed for situation selection")
     args = parser.parse_args()
+    try:
+        options = resolve_options(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     random.seed(args.seed)
     raw_dir = OUTPUT_DIR
@@ -325,12 +316,12 @@ def main():
     print("Scout friction dialogue generation")
     print(f"  Target:   {args.num} dialogues")
     print(f"  Dataset:  {DATASET_NAME} → {raw_dir}")
-    print(f"  Profile:  {args.profile}")
+    print(f"  Model:    {options.model}")
     print(f"  Dry run:  {args.dry_run}")
     print(f"  Purpose:  Identity anchoring under mild conversational pressure")
     print()
 
-    client = make_bedrock_client(args.profile)
+    client = OllamaClient(options)
 
     existing = [] if args.dry_run else load_existing(raw_dir)
     already = len(existing)
@@ -392,8 +383,9 @@ def main():
         if not args.dry_run:
             time.sleep(0.3)
 
-    if not args.dry_run and rows:
+    if not args.dry_run and generated:
         save_dataset(rows, raw_dir)
+    if not args.dry_run and rows and (generated or already >= args.num):
         register_dataset()
 
     print()

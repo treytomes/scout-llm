@@ -2,20 +2,20 @@
 voice_calibration_train.py
 
 Filters the tinystories_dialogue corpus for high-quality Scout-register examples
-using Bedrock Claude as the judge, then runs a short calibration training pass
+using local Ollama as the judge, then runs a short calibration training pass
 on Module 1.
 
 Goal: shift Module 1's output voice from SODA social-script patterns toward
 Scout's register (specific, present, staying with what matters) in ~300-500 steps.
 
 Usage:
-    # Score and filter only (no training):
-    python scripts/voice_calibration_train.py --dry-run
+    # Score and filter with regex only (no inference or training):
+    python scripts/voice_calibration_train.py --regex-only --dry-run
 
-    # Filter with Bedrock scoring + train:
+    # Filter with Ollama scoring + train (set SCOUT_OLLAMA_MODEL):
     python scripts/voice_calibration_train.py --steps 400 --lr 5e-5
 
-    # Use cached scores if available (skip API calls):
+    # Reuse eligible cached scores (the default):
     python scripts/voice_calibration_train.py --steps 400 --use-cached-scores
 
     # Adjust corpus size:
@@ -24,21 +24,23 @@ Usage:
 
 import argparse
 import json
-import os
 import re
 import sys
-import time
+from collections import Counter
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).parent.parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "src" / "server"))
+
+from server.ai_clients.ollama_client import OllamaClient, OllamaError, add_ollama_args, resolve_options
 
 # ── Voice document ─────────────────────────────────────────────────────────────
 
 VOICE_PATH = PROJECT_ROOT / "data" / "voice" / "scout_voice.txt"
 VOICE_TEXT = VOICE_PATH.read_text(encoding="utf-8") if VOICE_PATH.exists() else ""
 
-# ── Scoring rubric sent to Claude ─────────────────────────────────────────────
+# ── Scoring rubric sent to Ollama ─────────────────────────────────────────────
 
 SCORING_SYSTEM = f"""You are a corpus quality assessor for a language model training project.
 
@@ -77,41 +79,28 @@ SCORING_USER = """Dialogue to evaluate:
 Score this dialogue."""
 
 
-# ── Bedrock scoring ────────────────────────────────────────────────────────────
-
-def make_bedrock_client(profile: str = "digital-dev"):
-    import boto3
-    session = boto3.Session(profile_name=profile)
-    return session.client("bedrock-runtime", region_name="us-east-1")
+def _valid_score(score) -> bool:
+    # JSON booleans are Python ints, but not scores. Bounds also exclude NaN/Inf.
+    return type(score) in (int, float) and 1 <= score <= 10
 
 
-def score_with_bedrock(client, dialogue: str, model_id: str) -> tuple[float, str]:
-    """Score a single dialogue using Bedrock Claude. Returns (score, reason)."""
+def score_dialogue(client, dialogue: str, model: str | None) -> dict:
+    if client is None:
+        return {"score": _score_with_regex(dialogue), "reason": "regex", "provider": "regex"}
     try:
-        response = client.converse(
-            modelId=model_id,
-            messages=[{
-                "role": "user",
-                "content": [{"text": SCORING_USER.format(dialogue=dialogue[:3000])}]
-            }],
-            system=[{"text": SCORING_SYSTEM}],
-            inferenceConfig={"maxTokens": 100, "temperature": 0.1},
-        )
-        text = response["output"]["message"]["content"][0]["text"].strip()
-        # Strip markdown fences
-        text = re.sub(r"```json\s*|\s*```", "", text).strip()
-        # Extract score with regex first — robust against malformed JSON in reason field
-        score_match = re.search(r'"score"\s*:\s*(\d+(?:\.\d+)?)', text)
-        reason_match = re.search(r'"reason"\s*:\s*"([^"]*)"', text)
-        if score_match:
-            score = float(score_match.group(1))
-            reason = reason_match.group(1) if reason_match else ""
-            return score, reason
-        # Fallback: try full JSON parse
-        data = json.loads(text)
-        return float(data["score"]), data.get("reason", "")
-    except Exception as e:
-        return _score_with_regex(dialogue), f"fallback (bedrock error: {e})"
+        text = client.chat(SCORING_SYSTEM, SCORING_USER.format(dialogue=dialogue[:3000]),
+                           temperature=0.1, num_predict=100)
+        data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", text))
+        if not isinstance(data, dict) or not _valid_score(data.get("score")):
+            raise ValueError("expected a numeric score in [1, 10]")
+        if not isinstance(data.get("reason"), str):
+            raise ValueError("expected a reason string")
+        return {"score": data["score"], "reason": data["reason"],
+                "provider": "ollama", "model": model}
+    except (OllamaError, ValueError) as exc:
+        reason = f"regex fallback (Ollama error: {exc})"
+        print(reason, file=sys.stderr)
+        return {"score": _score_with_regex(dialogue), "reason": reason, "provider": "regex"}
 
 
 # ── Regex fallback scorer ─────────────────────────────────────────────────────
@@ -172,77 +161,55 @@ def save_score_cache(scores: dict):
 
 # ── Corpus filtering ──────────────────────────────────────────────────────────
 
-def score_corpus(dataset, bedrock_client=None, model_id: str = None,
-                 use_cached: bool = True, verbose: bool = True,
-                 concurrency: int = 20) -> list[tuple[float, int, str]]:
-    """
-    Score all dialogues. Returns list of (score, index, reason) sorted descending.
+def _cached_provider(entry, model: str | None) -> str | None:
+    if not isinstance(entry, dict) or not _valid_score(entry.get("score")):
+        return None
+    if "provider" not in entry:
+        return "legacy/unknown"
+    if entry["provider"] == "regex":
+        return "regex"
+    if model and entry["provider"] == "ollama" and entry.get("model") == model:
+        return "ollama"
+    return None
 
-    Uses Bedrock Claude with concurrent requests if client provided, regex fallback otherwise.
-    Caches results so repeated runs are instant.
-    concurrency: number of parallel Bedrock requests (default 20).
-    """
-    import concurrent.futures
 
-    cache = load_score_cache() if use_cached else {}
-    n = len(dataset)
-
-    # Split into cached and to-score
-    cached_results = {}
-    to_score = []
-    for i, row in enumerate(dataset):
-        key = str(i)
-        if use_cached and key in cache:
-            cached_results[i] = (cache[key]["score"], cache[key].get("reason", "cached"))
+def score_corpus(dataset, options, regex_only: bool = False,
+                 use_cached: bool = True, verbose: bool = True) -> list[tuple[float, int, str]]:
+    """Score pending dialogues serially and return all rows sorted by descending score."""
+    # Even --no-cache must preserve rows outside the selected corpus.
+    cache = load_score_cache()
+    model = None if regex_only else options.model
+    reused = Counter()
+    pending = []
+    for i in range(len(dataset)):
+        provider = _cached_provider(cache.get(str(i)), model) if use_cached else None
+        if provider:
+            reused[provider] += 1
         else:
-            to_score.append((i, row["text"]))
+            pending.append(i)
 
     if verbose:
-        mode = f"Bedrock Claude (concurrency={concurrency})" if bedrock_client else "regex fallback"
-        print(f"Scoring {n} dialogues ({mode})...")
-        print(f"  {len(cached_results)}/{n} already cached — {len(to_score)} calls needed")
-        if bedrock_client and to_score:
-            est_secs = len(to_score) / concurrency * 3.5
-            print(f"  Estimated time: ~{est_secs/60:.1f} minutes at {concurrency} concurrent requests")
+        print(f"Reusing {sum(reused.values())}/{len(dataset)} cached scores; {len(pending)} to score.")
+        for provider, count in reused.items():
+            print(f"  {provider}: {count}")
 
-    new_scores = {}
-    completed = [0]
-
-    def score_one(args):
-        idx, text = args
-        if bedrock_client:
-            score, reason = score_with_bedrock(bedrock_client, text, model_id)
-        else:
-            score = _score_with_regex(text)
-            reason = "regex"
-        return idx, score, reason
-
-    if to_score:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
-            futures = {executor.submit(score_one, item): item[0] for item in to_score}
-            for future in concurrent.futures.as_completed(futures):
-                idx, score, reason = future.result()
-                new_scores[str(idx)] = {"score": score, "reason": reason}
-                completed[0] += 1
-                if verbose and completed[0] % 50 == 0:
-                    print(f"  [{completed[0]+len(cached_results)}/{n}] scored")
-
-    if new_scores:
-        cache.update(new_scores)
+    if pending:
+        if not regex_only and not model:
+            raise ValueError("Uncached scoring requires --model or SCOUT_OLLAMA_MODEL; "
+                             "use --regex-only for local regex scoring instead.")
+        client = None if regex_only else OllamaClient(options)
+        for completed, i in enumerate(pending, start=1):
+            cache[str(i)] = score_dialogue(client, dataset[i]["text"], model)
+            if verbose and completed % 50 == 0:
+                print(f"  [{completed}/{len(pending)}] scored")
         save_score_cache(cache)
         if verbose:
-            print(f"  Saved {len(new_scores)} new scores to cache.")
+            print(f"  Saved {len(pending)} new scores to cache.")
 
-    # Combine all results
     scored = []
-    for i in range(n):
-        if i in cached_results:
-            score, reason = cached_results[i]
-        else:
-            entry = new_scores[str(i)]
-            score, reason = entry["score"], entry["reason"]
-        scored.append((score, i, reason))
-
+    for i in range(len(dataset)):
+        entry = cache[str(i)]
+        scored.append((entry["score"], i, entry.get("reason", "cached")))
     scored.sort(reverse=True)
     return scored
 
@@ -382,22 +349,23 @@ def main():
     parser.add_argument("--top-pct", type=float, default=0.40,
                         help="Top fraction of corpus to keep (default: 0.40 = top 40%%)")
     parser.add_argument("--min-score", type=float, default=6.0,
-                        help="Minimum Bedrock score to include (1-10, default: 6.0)")
+                        help="Minimum voice score to include (1-10, default: 6.0)")
     parser.add_argument("--dry-run", action="store_true",
                         help="Score and filter only — do not train")
     parser.add_argument("--use-cached-scores", action="store_true", default=True,
                         help="Use cached scores if available (default: True)")
     parser.add_argument("--no-cache", dest="use_cached_scores", action="store_false",
                         help="Ignore cached scores, re-score everything")
-    parser.add_argument("--no-bedrock", action="store_true",
-                        help="Use regex scoring only (no Bedrock API calls)")
-    parser.add_argument("--concurrency", type=int, default=20,
-                        help="Parallel Bedrock requests for scoring (default: 20)")
-    parser.add_argument("--profile", default="branch-dev",
-                        help="AWS profile for Bedrock (default: branch-dev)")
-    parser.add_argument("--model-id", default="us.anthropic.claude-haiku-4-5-20251001-v1:0",
-                        help="Bedrock model ID for scoring (default: Haiku 4.5 — fast and cheap)")
+    parser.add_argument("--regex-only", action="store_true",
+                        help="Use only legacy/regex cache entries and regex scoring (no inference)")
+    parser.add_argument("--concurrency", type=int, choices=[1], default=1,
+                        help="Scoring is serial; only 1 is supported")
+    add_ollama_args(parser)
     args = parser.parse_args()
+    try:
+        options = resolve_options(args, require_model=False)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # Load raw corpus
     raw_path = PROJECT_ROOT / "data" / "datasets" / "tinystories_dialogue" / "raw" / "train"
@@ -405,23 +373,11 @@ def main():
     dataset = load_from_disk(str(raw_path))
     print(f"Loaded {len(dataset)} dialogues from tinystories_dialogue")
 
-    # Set up Bedrock client
-    bedrock_client = None
-    if not args.no_bedrock:
-        try:
-            bedrock_client = make_bedrock_client(args.profile)
-            # Quick auth test — score a tiny string
-            score_with_bedrock(bedrock_client, "[Trey] Hi\n\n[Scout] Hello.", args.model_id)
-            print(f"Bedrock connected (profile: {args.profile}, model: {args.model_id})")
-        except Exception as e:
-            print(f"Bedrock unavailable ({e}) — falling back to regex scoring")
-            bedrock_client = None
-
-    # Score and filter
-    scored = score_corpus(dataset, bedrock_client=bedrock_client,
-                          model_id=args.model_id,
-                          use_cached=args.use_cached_scores,
-                          concurrency=args.concurrency)
+    try:
+        scored = score_corpus(dataset, options, regex_only=args.regex_only,
+                              use_cached=args.use_cached_scores)
+    except ValueError as exc:
+        parser.error(str(exc))
     filtered = filter_corpus(dataset, scored, top_pct=args.top_pct,
                               min_score=args.min_score)
 
