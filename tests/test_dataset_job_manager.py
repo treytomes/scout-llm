@@ -1,6 +1,8 @@
 import pytest
 from unittest.mock import patch, MagicMock
 
+from corpus.models.dataset_info import DatasetInfo
+
 
 def _make_manager():
     from workers.dataset_download_job_manager import DatasetDownloadJobManager
@@ -15,19 +17,25 @@ class TestStartDownload:
             with pytest.raises(KeyError):
                 mgr.start_download("nope")
 
-    def test_raises_value_error_for_missing_hf_path(self):
+    @pytest.mark.parametrize("missing_source", [None, ""])
+    def test_raises_value_error_for_missing_sources(self, missing_source):
         mgr = _make_manager()
-        info = MagicMock()
-        info.hf_path = None
-        with patch.object(mgr.repo, "load_dataset_info", return_value=info):
-            with pytest.raises(ValueError, match="no hf_path"):
-                mgr.start_download("local-only")
+        info = DatasetInfo("missing", missing_source, "SodaNormalizer", missing_source)
+        with patch.object(mgr.repo, "load_dataset_info", return_value=info), \
+             patch("workers.dataset_download_job_manager.DatasetDownloadJob") as MockJob:
+            with pytest.raises(ValueError, match="no hf_path or local_path"):
+                mgr.start_download("missing")
+            MockJob.assert_not_called()
+        assert mgr.jobs == {}
 
-    def test_starts_new_job(self):
+    @pytest.mark.parametrize(
+        "hf_path, local_path",
+        [("org/dataset", None), (None, "/tmp/scout-local.jsonl"),
+         ("org/dataset", "/tmp/scout-local.jsonl")],
+    )
+    def test_starts_new_job(self, hf_path, local_path):
         mgr = _make_manager()
-        info = MagicMock()
-        info.hf_path = "org/dataset"
-        info.normalizer = "SodaNormalizer"
+        info = DatasetInfo("SODA", hf_path, "SodaNormalizer", local_path)
         with patch.object(mgr.repo, "load_dataset_info", return_value=info), \
              patch("workers.dataset_download_job_manager.DatasetDownloadJob") as MockJob:
             mock_job = MagicMock()
@@ -38,25 +46,28 @@ class TestStartDownload:
 
             MockJob.assert_called_once_with(
                 name="SODA",
-                hf_dataset="org/dataset",
+                hf_dataset=hf_path,
                 normalizer_name="SodaNormalizer",
+                local_path=local_path,
             )
             mock_job.start.assert_called_once()
+            assert mgr.jobs["SODA"] is mock_job
 
     def test_does_not_restart_running_job(self):
         mgr = _make_manager()
-        info = MagicMock()
-        info.hf_path = "org/dataset"
-        info.normalizer = "SodaNormalizer"
+        info = DatasetInfo("SODA", "org/dataset", "SodaNormalizer")
 
         existing_job = MagicMock()
         existing_job.running = True
         mgr.jobs["SODA"] = existing_job
 
-        with patch.object(mgr.repo, "load_dataset_info", return_value=info):
+        with patch.object(mgr.repo, "load_dataset_info", return_value=info), \
+             patch("workers.dataset_download_job_manager.DatasetDownloadJob") as MockJob:
             mgr.start_download("SODA")
+            MockJob.assert_not_called()
 
         existing_job.start.assert_not_called()
+        assert mgr.jobs["SODA"] is existing_job
 
 
 class TestJobStatus:
