@@ -144,6 +144,8 @@ Conversations are saved automatically and listed in the sidebar. Click a convers
 
 The Training dashboard is where you start and monitor training runs.
 
+Before moving from Module 0 to Module 1, follow the [checkpoint preparation, activation and recovery guide](docs/Phase_Transition.md). Never activate a new phase by copying a checkpoint over `latest.pt`.
+
 **Starting a training run:**
 1. Click **Start Training**
 2. A dialog will appear — select a dataset, set the number of steps and learning rate
@@ -158,7 +160,7 @@ Training runs in the background. The dashboard polls for updates and shows:
 
 To stop a run early, click **Stop**.
 
-**Training logs** are listed at the bottom. Click a log row to load its data into the chart and table. Checkpoints are saved every 100 steps to `data/checkpoints/`.
+**Training logs** are listed at the bottom. Click a log row to load its data into the chart and table. Checkpoints are saved at the configured interval and at the end of training in `data/checkpoints/`.
 
 ---
 
