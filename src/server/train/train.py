@@ -23,6 +23,7 @@ import config
 from ai_clients.tokenizer import load_tokenizer
 from corpus.dataset_repository import DatasetRepository
 from corpus.models.packed_chunk_dataset import PackedChunkDataset, require_training_source
+from .phase0_progress import VERSION as PHASE0_PROGRESS, restore_progress
 from .target_metrics import TargetMetrics, target_loss, validation_loss
 from model.loader import (
     load_checkpoint,
@@ -96,7 +97,7 @@ def _frozen_state(model) -> dict:
     }
 
 
-def save_checkpoint(out_dir, step, model, optimizer, scheduler, cfg):
+def save_checkpoint(out_dir, step, model, optimizer, scheduler, cfg, *, phase0_training=False):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -116,6 +117,9 @@ def save_checkpoint(out_dir, step, model, optimizer, scheduler, cfg):
         "config": full_cfg,
     }
 
+    if phase0_training and phase == 0:
+        checkpoint['progress_version'] = PHASE0_PROGRESS
+
     # Only the protected two-module trainer publishes against these baselines.
     # The standalone dream-cycle writer is not a Phase 1 training resume.
     if phase == 1 and 'start_sha256' in full_cfg:
@@ -131,36 +135,6 @@ def save_checkpoint(out_dir, step, model, optimizer, scheduler, cfg):
     _update_checkpoint_metadata(out_dir, "latest.pt", step, full_cfg)
 
     logger.info("Saved checkpoint: %s", ckpt_path)
-
-
-def try_resume_checkpoint(model, optimizer, scheduler, checkpoint_dir, device):
-    latest = Path(checkpoint_dir) / "latest.pt"
-
-    if not latest.exists():
-        logger.info("No checkpoint found — starting fresh.")
-        return 0
-
-    logger.info("Resuming from checkpoint: %s", latest)
-
-    checkpoint, _ = load_checkpoint(latest, model, device)
-    return _restore_phase0_training_state(checkpoint, optimizer, scheduler)
-
-
-def _restore_phase0_training_state(checkpoint, optimizer, scheduler):
-    step = checkpoint.get("step", 0)
-
-    if "optimizer" in checkpoint:
-        optimizer.load_state_dict(checkpoint["optimizer"])
-
-    if "scheduler" in checkpoint:
-        try:
-            scheduler.load_state_dict(checkpoint["scheduler"])
-        except Exception:
-            logger.warning("Scheduler state incompatible — resetting.")
-
-    logger.info("Resumed from step %d", step)
-
-    return step
 
 
 def _training_parts(repo, names, tokenizer, block_size):
@@ -276,14 +250,12 @@ def _phase0(directory, tokenizer, model_config, device,
         raise RuntimeError('No trainable parameters found. Did you forget to add a module?')
     optimizer = AdamW(params, lr=lr, weight_decay=0.1, betas=(0.9, 0.95))
     scheduler = build_scheduler(optimizer, max_steps, warmup, min_lr)
-    if reset:
-        if not fresh and prior is None:
-            load_checkpoint(latest, model, device)
-        start = 0
-    elif prior is not None:
-        start = _restore_phase0_training_state(prior, optimizer, scheduler)
-    else:
-        start = try_resume_checkpoint(model, optimizer, scheduler, directory, device)
+    if not fresh and prior is None:
+        prior, _ = load_checkpoint(latest, model, device)
+    start = 0
+    if not reset and prior is not None:
+        start = restore_progress(directory, prior, model, optimizer, scheduler)
+        logger.info('Resumed from step %d', start)
     return model, optimizer, scheduler, start, cfg
 
 
@@ -449,9 +421,8 @@ def run_training(
 
             optimizer.step()
             scheduler.step()
+            step += 1
             optimizer.zero_grad()
-            if protected:
-                step += 1
 
             targets.add(loss.item(), valid_count)
 
@@ -514,12 +485,13 @@ def run_training(
             # Checkpoint
             # --------------------------------------------------
 
-            if step % config.SAVE_INTERVAL == 0 and step > start_step:
-
-                save_checkpoint(checkpoint_dir, step, model, optimizer, scheduler, save_cfg)
-
-            if not protected:
-                step += 1
+            if step % config.SAVE_INTERVAL == 0:
+                save_checkpoint(checkpoint_dir, step, model, optimizer, scheduler, save_cfg,
+                                phase0_training=not protected)
 
         logger.info("Training complete.")
-        save_checkpoint(checkpoint_dir, step, model, optimizer, scheduler, save_cfg)
+        # Keep the Phase 1 final publication contract. Phase 0 has no new
+        # snapshot to publish on a no-op or an already published boundary.
+        if protected or (step > start_step and step % config.SAVE_INTERVAL != 0):
+            save_checkpoint(checkpoint_dir, step, model, optimizer, scheduler, save_cfg,
+                            phase0_training=not protected)
