@@ -14,19 +14,19 @@ The [TorchSharp branch](https://github.com/treytomes/scout-llm/tree/feature/dotn
 
 ## Setup
 
-**Requirements**: Python 3.10+
+**Requirements**: Python 3.11 or newer (3.12 recommended). Check `python3 --version` before setup: `bootstrap.sh` uses that interpreter to create `.venv`.
 
 ```bash
 # Create virtual environment and install dependencies
 ./bootstrap.sh
 
-# Start the web server
+# Start the foreground server if it is not already running
 ./start.sh
 ```
 
-The server runs at [http://localhost:8000](http://localhost:8000).
+Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in your browser. If Scout is already running, open the existing address instead of starting a second server.
 
-To stop the server, press `Ctrl+C`.
+`./start.sh` runs Uvicorn on loopback without opening a window. Closing a tab leaves Scout running. Press `Ctrl+C` in the launching terminal to stop your foreground server. For development, opt into auto-reload with `./start.sh --reload`.
 
 ---
 

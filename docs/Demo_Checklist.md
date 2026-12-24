@@ -2,8 +2,8 @@
 
 ## Before presenting
 
-- Start from the repository root: `./start-server.sh`.
-- Open <http://127.0.0.1:8000/>. This launcher does not require Electron.
+- If Scout is not running, start it from the repository root with `./start.sh`.
+- Open <http://127.0.0.1:8000/> in a browser. Reuse a running instance rather than starting another.
 - Confirm the desired checkpoint is available; the tested exchange used `latest.pt` with modules 0 and 1.
 - Open “Sol — first exchange” as a saved fallback (ID `9c38b8e2-85f4-47cc-979d-2cc9888c25c5`). Conversations are local runtime data, not necessarily included in a fresh clone.
 - Save a screenshot or use the transcript in [Presentation.md](Presentation.md) if demonstrating on another machine.

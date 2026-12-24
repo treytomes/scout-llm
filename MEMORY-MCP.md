@@ -144,9 +144,7 @@ systemctl --user restart mcp-memory
 ## Toward a full local web server
 
 The memory service is one piece of an eventual always-on local infrastructure.
-The scout-llm FastAPI server currently runs on demand via `./start.sh`. To move
-toward an Apache-style always-on setup, the same systemd user service pattern
-applies to the FastAPI server:
+Use `./start.sh` for a foreground FastAPI server, or open the existing instance if one is running. For an optional always-on setup, the same systemd user service pattern can invoke the launcher directly:
 
 ```ini
 # ~/.config/systemd/user/scout-llm.service  (not yet created)
@@ -156,10 +154,7 @@ Description=Scout LLM Web Server
 [Service]
 Type=simple
 WorkingDirectory=/home/trey/projects/scout-llm
-ExecStart=/home/trey/projects/scout-llm/.venv/bin/uvicorn app:app \
-    --app-dir ./src/server \
-    --host 127.0.0.1 \
-    --port 8000
+ExecStart=/home/trey/projects/scout-llm/start.sh
 Restart=on-failure
 
 [Install]
