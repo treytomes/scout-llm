@@ -110,7 +110,7 @@ async function startTraining() {
     const freezeLC = document.getElementById("tdFreezeLC").checked;
     const resetOptimizer = document.getElementById("tdResetOptimizer").checked;
 
-    const freezeModules = freezeModule0 ? [0] : null;
+    const freezeModules = freezeModule0 ? [0] : [];
 
     hideTrainingDialog();
     document.getElementById("startBtn").disabled = true;

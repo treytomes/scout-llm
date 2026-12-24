@@ -212,7 +212,35 @@ def build_log_path(prefix="training"):
         idx += 1
 
 
-def _phase0(directory, tokenizer, model_config, device, freeze_modules, freeze_language_core,
+def validate_freeze_request(active_phase1, freeze_modules, freeze_language_core):
+    """Flags may confirm protection, never choose a phase or override its policy."""
+    if not active_phase1:
+        if freeze_modules or freeze_language_core:
+            raise ValueError('Phase 0 must train the foundation; disable both freeze options and retry.')
+    elif freeze_modules and not (len(freeze_modules) == 1 and type(freeze_modules[0]) is int
+                                 and freeze_modules[0] == 0):
+        raise ValueError('Phase 1 must train Module 1; only Module 0 may be explicitly frozen.')
+
+
+def _classify(directory, tokenizer, require_phase1):
+    from .publication import preflight
+
+    try:
+        active = preflight(directory, tokenizer)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise type(exc)(f'{exc}. Preserve these files; use a separate verified checkpoint set.') from exc
+    if require_phase1 and active is None:
+        raise ValueError('Calibration requires active Phase 1. Select an activated checkpoint set '
+                         'or prepare and activate a verified Phase 0 checkpoint first.')
+    return active
+
+
+def check_calibration_source():
+    """Check before scoring; the trainer independently rechecks before use."""
+    _classify(Path(config.CHECKPOINT_DIR), load_tokenizer(), require_phase1=True)
+
+
+def _phase0(directory, tokenizer, model_config, device,
             reset, max_steps, lr, min_lr, warmup):
     """Keep legacy Phase 0 usable, without granting it transition provenance."""
     from .foundation import phase0_config, load_rebuild_state
@@ -243,10 +271,6 @@ def _phase0(directory, tokenizer, model_config, device, freeze_modules, freeze_l
         else:
             prior = None
             model = init_model_for_checkpoint(latest, tokenizer.vocab_size, device, model_config)
-    for index in freeze_modules or ():
-        model.freeze_module(index)
-    if freeze_language_core:
-        model.freeze_language_core()
     params = [p for p in model.parameters() if p.requires_grad]
     if not params:
         raise RuntimeError('No trainable parameters found. Did you forget to add a module?')
@@ -264,19 +288,17 @@ def _phase0(directory, tokenizer, model_config, device, freeze_modules, freeze_l
 
 
 def _setup_run(directory, tokenizer, model_config, device, freeze_modules, freeze_language_core,
-               reset, max_steps, lr, min_lr, warmup):
-    from .publication import preflight, verify_baselines
+               reset, max_steps, lr, min_lr, warmup, require_phase1=False):
+    from .publication import verify_baselines
     from .foundation import strict_model, protect, check_update
     from .continuity import phase1_optimizer
 
-    active = preflight(directory, tokenizer)
+    active = _classify(directory, tokenizer, require_phase1)
+    validate_freeze_request(active is not None, freeze_modules, freeze_language_core)
     if active is None:
-        return _phase0(directory, tokenizer, model_config, device, freeze_modules,
-                       freeze_language_core, reset, max_steps, lr, min_lr, warmup)
+        return _phase0(directory, tokenizer, model_config, device, reset, max_steps, lr, min_lr, warmup)
 
     checkpoint, start_digest, is_start = active
-    if any(index != 0 for index in (freeze_modules or ())):
-        raise ValueError('Phase 1 must train Module 1; only Module 0 may be explicitly frozen')
     model = strict_model(checkpoint, tokenizer, 1).to(device)
     protect(model)
     cfg = dict(checkpoint['config'], start_sha256=start_digest)
@@ -304,6 +326,7 @@ def run_training(
     freeze_modules: list = None,   # e.g. [0] to freeze module 0 before training
     freeze_language_core: bool = False,
     stop_flag: list = None,
+    *, require_phase1: bool = False,
 ):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("Device: %s", device)
@@ -321,7 +344,8 @@ def run_training(
         checkpoint_dir, tokenizer, model_config, device, freeze_modules, freeze_language_core,
         reset_optimizer, max_steps, lr if lr is not None else config.LEARNING_RATE,
         min_lr if min_lr is not None else config.MIN_LR,
-        warmup_steps if warmup_steps is not None else config.WARMUP_STEPS)
+        warmup_steps if warmup_steps is not None else config.WARMUP_STEPS,
+        require_phase1)
     protected = save_cfg['phase'] == 1
     if protected:
         model_config = save_cfg['module_configs'][0]

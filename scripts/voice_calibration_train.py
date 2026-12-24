@@ -324,6 +324,7 @@ def run_calibration_training(dataset_name: str, steps: int, lr: float):
         min_lr=lr / 10,
         warmup_steps=min(50, steps // 8),
         reset_optimizer=True,
+        require_phase1=True,
     ):
         step = metrics.get("step", 0)
         if step % config.LOG_INTERVAL == 0:
@@ -367,6 +368,13 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
 
+    if not args.dry_run:
+        from train.train import check_calibration_source
+        try:
+            check_calibration_source()
+        except (ValueError, RuntimeError, OSError) as exc:
+            parser.error(str(exc))
+
     # Load raw corpus
     raw_path = PROJECT_ROOT / "data" / "datasets" / "tinystories_dialogue" / "raw" / "train"
     from datasets import load_from_disk
@@ -394,7 +402,10 @@ def main():
     dataset_name = prepare_dataset(filtered)
 
     # Train
-    run_calibration_training(dataset_name, args.steps, args.lr)
+    try:
+        run_calibration_training(dataset_name, args.steps, args.lr)
+    except (ValueError, RuntimeError, OSError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

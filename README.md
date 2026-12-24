@@ -8,6 +8,26 @@ The goal is not a capable assistant. The goal is a model with genuine interiorit
 
 ---
 
+## Starting training safely
+
+Leave both freeze boxes unchecked. In Phase 0 (fresh, resume or optimizer reset),
+Module 0 and the language core must train. Omit `freeze_modules` or send `[]`
+(not JSON `null`); leave `freeze_language_core` false. A successful start request
+queues work: check the dashboard or `/api/training/status` for terminal errors.
+
+In active Phase 1, Module 0, the tied embedding/head and router are protected
+automatically. Explicit `[0]` or a core freeze confirms protection; never freeze
+Module 1. Neither the conversational preset nor optimizer reset activates Phase 1.
+For a selected eligible Phase 0 checkpoint, prepare with `python scripts/phase_transition.py`,
+then deliberately activate with `python scripts/phase_transition.py --activate`.
+Use optimizer reset on the first Phase 1 run. For ambiguous, damaged or interrupted
+sets preserve all files and use a separate known-good set; do not remove markers
+or edit metadata to force a resume.
+
+Voice calibration checks active Phase 1 before scoring and at trainer entry. A
+late refusal does not undo earlier scoring or dataset preparation. `--dry-run`
+can still score, filter and update the score cache without a checkpoint.
+
 ## .NET port
 
 The [TorchSharp branch](https://github.com/treytomes/scout-llm/tree/feature/dotnet) preserves both C# projects (`Scout` and `ScoutV0`), their guide, and the Python checkpoint and comparison tools.
