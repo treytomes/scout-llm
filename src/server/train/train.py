@@ -18,10 +18,9 @@ import torch.nn.functional as F
 from pathlib import Path
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR, CosineAnnealingLR, SequentialLR
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import DataLoader
 
 import config
-from .data import build_dataloader
 from ai_clients.tokenizer import load_tokenizer
 from corpus.dataset_repository import DatasetRepository
 from corpus.models.packed_chunk_dataset import PackedChunkDataset
@@ -30,7 +29,7 @@ from model.loader import (
     load_fresh_model,
     init_model_for_checkpoint,
 )
-from model.model import count_parameters
+from model.model import ScoutModel, count_parameters
 
 
 logger = logging.getLogger(config.LOGGER_NAME)
@@ -117,6 +116,14 @@ def save_checkpoint(out_dir, step, model, optimizer, scheduler, cfg):
         "config": full_cfg,
     }
 
+    # Only the protected two-module trainer publishes against these baselines.
+    # The standalone dream-cycle writer is not a Phase 1 training resume.
+    if phase == 1 and 'start_sha256' in full_cfg:
+        from .publication import publish, verify_baselines
+        verify_baselines(out_dir, model, full_cfg)
+        publish(out_dir, ckpt_path.name, checkpoint)
+        return
+
     torch.save(checkpoint, ckpt_path)
     torch.save(checkpoint, latest_path)
 
@@ -135,8 +142,11 @@ def try_resume_checkpoint(model, optimizer, scheduler, checkpoint_dir, device):
 
     logger.info("Resuming from checkpoint: %s", latest)
 
-    checkpoint, state = load_checkpoint(latest, model, device)
+    checkpoint, _ = load_checkpoint(latest, model, device)
+    return _restore_phase0_training_state(checkpoint, optimizer, scheduler)
 
+
+def _restore_phase0_training_state(checkpoint, optimizer, scheduler):
     step = checkpoint.get("step", 0)
 
     if "optimizer" in checkpoint:
@@ -164,29 +174,34 @@ def validation_loss(model, loader, device, num_batches: int = 20):
     dataset's validation split.
     """
 
-    model.eval()
+    # Restoring model.train() recursively would re-enable dropout in Module 0.
+    modes = [(module, module.training) for module in model.modules()]
+    try:
+        model.eval()
 
-    total_loss = 0.0
-    count = 0
+        total_loss = 0.0
+        count = 0
 
-    for batch in loader:
-        if count >= num_batches:
-            break
+        for batch in loader:
+            if count >= num_batches:
+                break
 
-        x = batch["input_ids"].to(device)
-        y = batch["labels"].to(device)
+            x = batch["input_ids"].to(device)
+            y = batch["labels"].to(device)
 
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-            logits = model(x)
-            loss = F.cross_entropy(
-                logits.view(-1, logits.size(-1)),
-                y.view(-1),
-            )
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                logits = model(x)
+                loss = F.cross_entropy(
+                    logits.view(-1, logits.size(-1)),
+                    y.view(-1),
+                )
 
-        total_loss += loss.item()
-        count += 1
+            total_loss += loss.item()
+            count += 1
+    finally:
+        for module, training in modes:
+            module.training = training
 
-    model.train()
 
     return total_loss / max(count, 1)
 
@@ -210,6 +225,82 @@ def build_log_path(prefix="training"):
             return path
 
         idx += 1
+
+
+def _phase0(directory, tokenizer, model_config, device, freeze_modules, freeze_language_core,
+            reset, max_steps, lr, min_lr, warmup):
+    """Keep legacy Phase 0 usable, without granting it transition provenance."""
+    from .foundation import phase0_config, load_rebuild_state
+
+    latest = directory / 'latest.pt'
+    fresh = not latest.exists()
+    prior = None
+    cfg = phase0_config(tokenizer, model_config, eligible=fresh)
+    if fresh:
+        model = load_fresh_model(device, model_config)
+    else:
+        prior = torch.load(latest, map_location='cpu', weights_only=True)
+        previous = prior.get('config', {})
+        if previous.get('provenance') == 'rebuild-v1':
+            cfg = phase0_config(tokenizer, model_config, eligible=True)
+            # Phase 0 may grow its context for the bridge, not silently change
+            # tokenizer or drop layers when resumed with a different preset.
+            modules = previous.get('module_configs', [])
+            if (previous.get('tokenizer') != cfg['tokenizer'] or len(modules) != 1
+                    or dict(modules[0], block_size=model_config['block_size']) != model_config
+                    or previous.get('vocab_size') != tokenizer.vocab_size
+                    or previous.get('block_size') != modules[0].get('block_size')):
+                raise ValueError('Phase 0 provenance mismatch: use the original tokenizer and architecture')
+            model = ScoutModel(tokenizer.vocab_size, model_config)
+            load_rebuild_state(model, prior.get('model'), 0,
+                               resize_context=previous['block_size'] != model_config['block_size'])
+            model.to(device)
+        else:
+            prior = None
+            model = init_model_for_checkpoint(latest, tokenizer.vocab_size, device, model_config)
+    for index in freeze_modules or ():
+        model.freeze_module(index)
+    if freeze_language_core:
+        model.freeze_language_core()
+    params = [p for p in model.parameters() if p.requires_grad]
+    if not params:
+        raise RuntimeError('No trainable parameters found. Did you forget to add a module?')
+    optimizer = AdamW(params, lr=lr, weight_decay=0.1, betas=(0.9, 0.95))
+    scheduler = build_scheduler(optimizer, max_steps, warmup, min_lr)
+    if reset:
+        if not fresh and prior is None:
+            load_checkpoint(latest, model, device)
+        start = 0
+    elif prior is not None:
+        start = _restore_phase0_training_state(prior, optimizer, scheduler)
+    else:
+        start = try_resume_checkpoint(model, optimizer, scheduler, directory, device)
+    return model, optimizer, scheduler, start, cfg
+
+
+def _setup_run(directory, tokenizer, model_config, device, freeze_modules, freeze_language_core,
+               reset, max_steps, lr, min_lr, warmup):
+    from .publication import preflight, verify_baselines
+    from .foundation import strict_model, protect, check_update
+    from .continuity import phase1_optimizer
+
+    active = preflight(directory, tokenizer)
+    if active is None:
+        return _phase0(directory, tokenizer, model_config, device, freeze_modules,
+                       freeze_language_core, reset, max_steps, lr, min_lr, warmup)
+
+    checkpoint, start_digest, is_start = active
+    if any(index != 0 for index in (freeze_modules or ())):
+        raise ValueError('Phase 1 must train Module 1; only Module 0 may be explicitly frozen')
+    model = strict_model(checkpoint, tokenizer, 1).to(device)
+    protect(model)
+    cfg = dict(checkpoint['config'], start_sha256=start_digest)
+    verify_baselines(directory, model, cfg)
+    optimizer, scheduler, start, schedule = phase1_optimizer(
+        model, checkpoint, is_start, reset, max_steps, lr, min_lr, warmup)
+    cfg['schedule'] = schedule
+    check_update(model, optimizer)
+    return model, optimizer, scheduler, start, cfg
 
 
 # ─────────────────────────────────────────────────────────────
@@ -237,325 +328,210 @@ def run_training(
     tokenizer = load_tokenizer()
     logger.info("Tokenizer loaded.")
 
+    from .foundation import check_update
+
+    # Resolve checkpoint identity and restore training state before allocating a
+    # log, tokenizing a corpus, starting data workers or writing checkpoints.
+    model, optimizer, scheduler, start_step, save_cfg = _setup_run(
+        checkpoint_dir, tokenizer, model_config, device, freeze_modules, freeze_language_core,
+        reset_optimizer, max_steps, lr if lr is not None else config.LEARNING_RATE,
+        min_lr if min_lr is not None else config.MIN_LR,
+        warmup_steps if warmup_steps is not None else config.WARMUP_STEPS)
+    protected = save_cfg['phase'] == 1
+    if protected:
+        model_config = save_cfg['module_configs'][0]
+    else:
+        model.train()
+    logger.info('Model parameter counts: %s', count_parameters(model))
+    model = torch.compile(model)
+    if protected:
+        check_update(model, optimizer)
+
     # --------------------------------------------------
     # CSV logging
     # --------------------------------------------------
 
     metrics_path = build_log_path()
 
-    csv_file = open(metrics_path, "a", newline="")
+    with open(metrics_path, "a", newline="") as csv_file:
+        csv_writer = csv.DictWriter(
+            csv_file,
+            fieldnames=[
+                "step",
+                "loss",
+                "avg_loss",
+                "lr",
+                "val_loss",
+                "elapsed",
+                "tokens_per_sec",
+                "eta",
+            ],
+        )
 
-    csv_writer = csv.DictWriter(
-        csv_file,
-        fieldnames=[
-            "step",
-            "loss",
-            "avg_loss",
-            "lr",
-            "val_loss",
-            "elapsed",
-            "tokens_per_sec",
-            "eta",
-        ],
-    )
+        if csv_file.tell() == 0:
+            csv_writer.writeheader()
+        logger.info("CSV log file ready.")
 
-    if csv_file.tell() == 0:
-        csv_writer.writeheader()
-    logger.info("CSV log file ready.")
+        # --------------------------------------------------
+        # Load dataset(s)
+        # --------------------------------------------------
 
-    # --------------------------------------------------
-    # Load dataset(s)
-    # --------------------------------------------------
+        from torch.utils.data import ConcatDataset
 
-    from torch.utils.data import ConcatDataset
+        repo = DatasetRepository()
+        dataset_names = [dataset_name] if isinstance(dataset_name, str) else dataset_name
 
-    repo = DatasetRepository()
-    dataset_names = [dataset_name] if isinstance(dataset_name, str) else dataset_name
+        train_parts = []
+        val_parts = []
 
-    train_parts = []
-    val_parts = []
-
-    for name in dataset_names:
-        ds_model = repo.get_dataset(name)
-        if not ds_model.is_tokenized():
-            ds_model.tokenize()
-        train_parts.append(PackedChunkDataset(
-            ds_model.get_tokenized("train"),
-            block_size=model_config["block_size"],
-        ))
-        if "validation" in ds_model.get_split_names():
-            val_parts.append(PackedChunkDataset(
-                ds_model.get_tokenized("validation"),
+        for name in dataset_names:
+            ds_model = repo.get_dataset(name)
+            if not ds_model.is_tokenized():
+                ds_model.tokenize()
+            train_parts.append(PackedChunkDataset(
+                ds_model.get_tokenized("train"),
                 block_size=model_config["block_size"],
             ))
+            if "validation" in ds_model.get_split_names():
+                val_parts.append(PackedChunkDataset(
+                    ds_model.get_tokenized("validation"),
+                    block_size=model_config["block_size"],
+                ))
 
-    train_dataset = ConcatDataset(train_parts) if len(train_parts) > 1 else train_parts[0]
-    logger.info("Train dataset: %d blocks across %d source(s)", len(train_dataset), len(train_parts))
+        train_dataset = ConcatDataset(train_parts) if len(train_parts) > 1 else train_parts[0]
+        logger.info("Train dataset: %d blocks across %d source(s)", len(train_dataset), len(train_parts))
 
-    loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=config.NUM_WORKERS,
-    )
-
-    val_loader = None
-    if val_parts:
-        val_dataset = ConcatDataset(val_parts) if len(val_parts) > 1 else val_parts[0]
-        val_loader = DataLoader(
-            val_dataset,
+        loader = DataLoader(
+            train_dataset,
             batch_size=batch_size,
-            shuffle=False,
+            shuffle=True,
             num_workers=config.NUM_WORKERS,
         )
 
-    data_iter = iter(loader)
-
-    # --------------------------------------------------
-    # Checkpoint phase — read before building model so freeze logic can use it
-    # --------------------------------------------------
-
-    latest = Path(checkpoint_dir) / "latest.pt"
-    if latest.exists():
-        import json as _json
-        _meta_path = Path(checkpoint_dir) / "metadata.json"
-        _meta = _json.loads(_meta_path.read_text()) if _meta_path.exists() else {}
-        ckpt_phase = _meta.get("latest.pt", {}).get("phase", model_config.get("phase", 0))
-    else:
-        ckpt_phase = model_config.get("phase", 0)
-
-    # --------------------------------------------------
-    # Model
-    # --------------------------------------------------
-
-    if latest.exists():
-        # Match architecture to checkpoint (handles multi-module Phase 1+)
-        model = init_model_for_checkpoint(latest, tokenizer.vocab_size, device, model_config)
-    else:
-        model = load_fresh_model(device, model_config)
-
-    # ── Freeze policy ──────────────────────────────────────────────────────────
-    # Phase 1+ always freezes module 0 (TinyStories linguistic core) regardless
-    # of what caller passed. This is the developmental architecture invariant:
-    # earlier modules are never updated by later training phases.
-    # Explicit freeze_modules/freeze_language_core args layer on top.
-    if ckpt_phase >= 1:
-        model.freeze_module(0)
-        logger.info("Phase %d: module 0 frozen automatically.", ckpt_phase)
-
-    if freeze_modules:
-        for idx in freeze_modules:
-            if idx != 0 or ckpt_phase < 1:  # avoid double-freezing module 0
-                model.freeze_module(idx)
-
-    if freeze_language_core:
-        model.freeze_language_core()
-
-    # Hard assertion: in Phase 1+, module 0 must be frozen before we build the
-    # optimizer. If it isn't, we'd silently update the TinyStories foundation.
-    if ckpt_phase >= 1:
-        assert not any(p.requires_grad for p in model.expert_modules[0].parameters()), \
-            "FATAL: Phase 1+ training started with module 0 unfrozen. Aborting."
-        logger.info("Freeze assertion passed: module 0 confirmed frozen.")
-
-    param_stats = count_parameters(model)
-
-    logger.info(
-        "Model parameters: %dM total, %dM trainable, %dM frozen",
-        param_stats["total_millions"],
-        param_stats["trainable_millions"],
-        round(param_stats["frozen"] / 1e6, 2),
-    )
-
-    # --------------------------------------------------
-    # Optimizer — only trainable parameters
-    # --------------------------------------------------
-
-    effective_lr = lr if lr is not None else config.LEARNING_RATE
-    effective_min_lr = min_lr if min_lr is not None else config.MIN_LR
-    effective_warmup = warmup_steps if warmup_steps is not None else config.WARMUP_STEPS
-
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    if not trainable_params:
-        raise RuntimeError("No trainable parameters found. Did you forget to add a module?")
-
-    optimizer = AdamW(
-        trainable_params,
-        lr=effective_lr,
-        weight_decay=0.1,
-        betas=(0.9, 0.95),
-    )
-
-    # --------------------------------------------------
-    # Scheduler
-    # --------------------------------------------------
-
-    scheduler = build_scheduler(
-        optimizer,
-        total_steps=max_steps,
-        warmup_steps=effective_warmup,
-        min_lr=effective_min_lr,
-    )
-
-    # --------------------------------------------------
-    # Resume checkpoint
-    # --------------------------------------------------
-
-    if reset_optimizer:
-        # Load model weights only — discard optimizer/scheduler state.
-        # Use this when fine-tuning from a checkpoint trained on a different
-        # corpus so stale momentum doesn't interfere with the new signal.
-        if latest.exists():
-            logger.info("Loading model weights only (--reset-optimizer): %s", latest)
-            load_checkpoint(latest, model, device)
-            start_step = 0
-        else:
-            logger.info("No checkpoint found — starting fresh.")
-            start_step = 0
-    else:
-        start_step = try_resume_checkpoint(
-            model,
-            optimizer,
-            scheduler,
-            checkpoint_dir,
-            device,
-        )
-
-    model = torch.compile(model)
-    model.train()
-
-    step = start_step
-
-    start_time = time.time()
-    last_log_time = start_time
-    accum_loss = 0.0
-
-    logger.info("Training from step %d → %d", start_step, max_steps)
-
-    # --------------------------------------------------
-    # Training loop
-    # --------------------------------------------------
-
-    while step < max_steps and not (stop_flag and stop_flag[0]):
-        try:
-            batch = next(data_iter)
-        except StopIteration:
-            data_iter = iter(loader)
-            batch = next(data_iter)
-
-        x = batch["input_ids"].to(device)
-        y = batch["labels"].to(device)
-
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-            logits = model(x)
-            loss = F.cross_entropy(
-                logits.view(-1, logits.size(-1)),
-                y.view(-1),
+        val_loader = None
+        if val_parts:
+            val_dataset = ConcatDataset(val_parts) if len(val_parts) > 1 else val_parts[0]
+            val_loader = DataLoader(
+                val_dataset,
+                batch_size=batch_size,
+                shuffle=False,
+                num_workers=config.NUM_WORKERS,
             )
 
-        loss.backward()
+        data_iter = iter(loader)
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        step = start_step
 
-        optimizer.step()
-        scheduler.step()
-        optimizer.zero_grad()
+        start_time = time.time()
+        last_log_time = start_time
+        accum_loss = 0.0
 
-        accum_loss += loss.item()
-
-        # --------------------------------------------------
-        # Logging
-        # --------------------------------------------------
-
-        if step % config.LOG_INTERVAL == 0:
-            now = time.time()
-
-            elapsed = now - start_time
-            interval = now - last_log_time
-            last_log_time = now
-
-            step_time = interval / max(config.LOG_INTERVAL, 1)
-
-            tokens_per_step = model_config["block_size"] * batch_size
-
-            tokens_per_sec = (
-                tokens_per_step * config.LOG_INTERVAL
-            ) / max(interval, 1e-6)
-
-            remaining_steps = max_steps - step
-            eta = remaining_steps * step_time
-
-            current_lr = scheduler.get_last_lr()[0]
-
-            avg_loss = accum_loss / max(step - start_step + 1, 1)
-
-            val_loss = None
-
-            if (
-                val_loader is not None
-                and step > 0
-                and step % (config.LOG_INTERVAL * 10) == 0
-            ):
-                val_loss = validation_loss(model, val_loader, device)
-
-            metrics = {
-                "step": step,
-                "loss": loss.item(),
-                "avg_loss": avg_loss,
-                "lr": current_lr,
-                "val_loss": val_loss,
-                "elapsed": elapsed,
-                "tokens_per_sec": tokens_per_sec,
-                "eta": eta,
-            }
-
-            csv_writer.writerow(metrics)
-            csv_file.flush()
-
-            logger.info(
-                "step %d | loss %.4f | lr %.6f | %.0f tok/s",
-                step,
-                loss.item(),
-                current_lr,
-                tokens_per_sec,
-            )
-
-            yield metrics
+        logger.info("Training from step %d → %d", start_step, max_steps)
 
         # --------------------------------------------------
-        # Checkpoint
+        # Training loop
         # --------------------------------------------------
 
-        if step % config.SAVE_INTERVAL == 0 and step > start_step:
+        while step < max_steps and not (stop_flag and stop_flag[0]):
+            try:
+                batch = next(data_iter)
+            except StopIteration:
+                data_iter = iter(loader)
+                batch = next(data_iter)
 
-            save_checkpoint(
-                checkpoint_dir,
-                step,
-                model,
-                optimizer,
-                scheduler,
-                {
-                    "vocab_size": tokenizer.vocab_size,
-                    "block_size": model_config["block_size"],
-                    "phase": ckpt_phase,
-                },
-            )
+            x = batch["input_ids"].to(device)
+            y = batch["labels"].to(device)
 
-        step += 1
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                logits = model(x)
+                loss = F.cross_entropy(
+                    logits.view(-1, logits.size(-1)),
+                    y.view(-1),
+                )
 
-    logger.info("Training complete.")
+            loss.backward()
+            if protected:
+                check_update(model, optimizer)
 
-    csv_file.close()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
 
-    save_checkpoint(
-        checkpoint_dir,
-        step,
-        model,
-        optimizer,
-        scheduler,
-        {
-            "vocab_size": tokenizer.vocab_size,
-            "block_size": model_config["block_size"],
-            "phase": ckpt_phase,
-        },
-    )
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad()
+            if protected:
+                step += 1
+
+            accum_loss += loss.item()
+
+            # --------------------------------------------------
+            # Logging
+            # --------------------------------------------------
+
+            if step % config.LOG_INTERVAL == 0:
+                now = time.time()
+
+                elapsed = now - start_time
+                interval = now - last_log_time
+                last_log_time = now
+
+                step_time = interval / max(config.LOG_INTERVAL, 1)
+
+                tokens_per_step = model_config["block_size"] * batch_size
+
+                tokens_per_sec = (
+                    tokens_per_step * config.LOG_INTERVAL
+                ) / max(interval, 1e-6)
+
+                remaining_steps = max_steps - step
+                eta = remaining_steps * step_time
+
+                current_lr = scheduler.get_last_lr()[0]
+
+                avg_loss = accum_loss / max(step - start_step + (0 if protected else 1), 1)
+
+                val_loss = None
+
+                if (
+                    val_loader is not None
+                    and step > 0
+                    and step % (config.LOG_INTERVAL * 10) == 0
+                ):
+                    val_loss = validation_loss(model, val_loader, device)
+
+                metrics = {
+                    "step": step,
+                    "loss": loss.item(),
+                    "avg_loss": avg_loss,
+                    "lr": current_lr,
+                    "val_loss": val_loss,
+                    "elapsed": elapsed,
+                    "tokens_per_sec": tokens_per_sec,
+                    "eta": eta,
+                }
+
+                csv_writer.writerow(metrics)
+                csv_file.flush()
+
+                logger.info(
+                    "step %d | loss %.4f | lr %.6f | %.0f tok/s",
+                    step,
+                    loss.item(),
+                    current_lr,
+                    tokens_per_sec,
+                )
+
+                yield metrics
+
+            # --------------------------------------------------
+            # Checkpoint
+            # --------------------------------------------------
+
+            if step % config.SAVE_INTERVAL == 0 and step > start_step:
+
+                save_checkpoint(checkpoint_dir, step, model, optimizer, scheduler, save_cfg)
+
+            if not protected:
+                step += 1
+
+        logger.info("Training complete.")
+        save_checkpoint(checkpoint_dir, step, model, optimizer, scheduler, save_cfg)
