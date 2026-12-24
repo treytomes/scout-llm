@@ -11,7 +11,7 @@ export HF_DATASETS_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false
 "$py" -m coverage erase
 rc=0
-"$py" -m coverage run -m pytest . --ignore=.opencode --ignore=.venv --ignore=electron/node_modules --continue-on-collection-errors --junitxml=.test-results/junit.xml "$@" || rc=$?
+"$py" -m coverage run -m pytest . --ignore=.opencode --ignore=.venv --continue-on-collection-errors --junitxml=.test-results/junit.xml "$@" || rc=$?
 "$py" -m coverage report || rc=1
 "$py" -m coverage json -o .test-results/coverage.json || rc=1
 "$py" -m coverage xml -o .test-results/coverage.xml || rc=1

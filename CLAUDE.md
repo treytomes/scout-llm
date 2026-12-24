@@ -18,6 +18,8 @@ Scout is not being built to be conventionally useful. The goal is to create a mo
 
 ### Environment Setup
 
+Check `python3 --version` before bootstrap. Use Python 3.11+ (3.12 recommended).
+
 ```bash
 # Create virtual environment and install dependencies
 ./bootstrap.sh
@@ -29,7 +31,7 @@ source activate.sh
 ./start.sh
 ```
 
-The web server runs on FastAPI with uvicorn in reload mode at `http://localhost:8000`.
+Open `http://127.0.0.1:8000/` in a browser. Reuse an existing server rather than starting another. Reload is off by default. Closing a tab does not stop the server; Ctrl+C stops your foreground process.
 
 ### Key Commands
 
@@ -41,8 +43,7 @@ The web server runs on FastAPI with uvicorn in reload mode at `http://localhost:
 **Development**:
 ```bash
 # Start server with auto-reload
-source .venv/bin/activate
-uvicorn app:app --app-dir ./src/server --reload
+./start.sh --reload
 ```
 
 **Dataset Management**:

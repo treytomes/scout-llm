@@ -20,7 +20,7 @@
 
 ### Subject A and B — v2 chat UI
 
-1. Start server: `source activate.sh && uvicorn app:app --app-dir ./src/server --reload`
+1. If no server is running, start one with `./start.sh --reload`
 2. Open `http://localhost:8000/chat/`
 3. Select checkpoint from dropdown before each conversation:
    - **A**: `📌 phase 1 end · step 4,664 (current)`
