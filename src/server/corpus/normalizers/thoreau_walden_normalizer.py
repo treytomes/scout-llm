@@ -5,7 +5,7 @@ Structure: Named chapters (Title Case, alone on a line between blank lines):
   "Economy", "Where I Lived, and What I Lived For", "Reading", etc.
 Also includes "On The Duty of Civil Disobedience" as a separate essay at the end.
 
-Each chapter/essay is the natural unit. "Economy" is very long and will be windowed.
+Each chapter/essay is the natural unit. "Economy" is very long and may require deferral.
 """
 
 import re

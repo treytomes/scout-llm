@@ -4,8 +4,7 @@ Normalizer for The Diary of a Young Girl by Anne Frank (Gutenberg text).
 Structure: dated diary entries, each beginning with a line like:
   "Sunday, 14 June, 1942"  or  "Thursday, 16 July, 1942"
 
-Each dated entry is the natural unit. Most are 200–800 tokens, so they pack
-well. Long entries (rare) are windowed.
+Each dated entry is the natural unit. Keep entries separate; defer oversized entries intact.
 """
 
 import re

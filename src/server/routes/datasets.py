@@ -108,7 +108,7 @@ def preview_dataset(
         )
     except KeyError as e:
         raise HTTPException(422, detail=f"Unknown split {split_name!r} for {name!r}.") from e
-    except (FileExistsError, FileNotFoundError) as e:
+    except (FileExistsError, FileNotFoundError, ValueError) as e:
         raise HTTPException(422, detail=str(e)) from e
     except HTTPException:
         raise
@@ -131,7 +131,7 @@ def training_plan(name: str, req: TrainingPlanRequest):
         rows = model.get_normalized(req.split_name)
     except KeyError as e:
         raise HTTPException(422, detail=f"Unknown split {req.split_name!r} for {name!r}.") from e
-    except (FileExistsError, FileNotFoundError) as e:
+    except (FileExistsError, FileNotFoundError, ValueError) as e:
         raise HTTPException(422, detail=str(e)) from e
 
     tokenizer = load_tokenizer()

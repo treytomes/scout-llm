@@ -6,7 +6,7 @@ Structure: 102 essays across 3 books, each headed:
   "THAT MEN BY VARIOUS WAYS ARRIVE AT THE SAME END." (ALL-CAPS title)
 
 Each essay is the natural unit. Most essays are long (2000-8000 tokens) and
-will be windowed with overlap since they are continuous prose.
+remain whole when eligible.
 """
 
 import re
@@ -28,7 +28,6 @@ _PREFACE_RE = re.compile(
 class MontaigneEssaysNormalizer(ReflectiveTextNormalizer):
 
     source_name = "montaigne_essays"
-    # defer_oversized = False: essays are continuous prose, windowing is appropriate.
 
     def strip_document_noise(self, text: str) -> str:
         # Remove editor preface, life, and letters before the first essay.

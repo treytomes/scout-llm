@@ -39,17 +39,17 @@ data/datasets/{name}/
 
 1. Obtain raw data through the download job or generation scripts.
 2. Run a full-dataset normalizer override when needed; otherwise filter then map each row.
-3. Save normalized rows to disk. Re-normalization invalidates existing normalized/tokenized directories.
+3. Save normalized rows to disk. Reflective and DailyDialog preparation require fresh outputs; some older paths still replace existing artifacts.
 4. Encode `chunk` with `add_special_tokens=False` and save `tokens`.
 5. At training time, build shifted next-token input/label tensors.
 
-Presence checks mainly test whether directories exist, not whether data is valid or complete. Generated/local data needs its own provenance and validation record.
+Reflective readiness uses manifests, not directory existence. Other datasets may still use directory presence. Generated/local data needs its own provenance and validation record.
 
 ## Dataset-specific choices
 
 ### TinyStories and synthetic dialogue
 
-`TinyStoriesNormalizer` accepts all rows and copies `text` to `chunk`; it does not add EOS. `ScoutDialogueNormalizer` rejects empty text but otherwise passes it through unchanged. Generation scripts therefore bear responsibility for speaker format, length, and termination. The common tokenizer comment that normalizers embed `</s>` is not true of every normalizer.
+`TinyStoriesNormalizer` accepts all rows and copies `text` to `chunk`; it does not add EOS. `ScoutDialogueNormalizer` rejects empty text but otherwise passes it through unchanged. Generation scripts therefore bear responsibility for speaker format, length, and termination. At sample construction the trainer supplies a virtual terminal EOS if absent. It does not concatenate different rows.
 
 `scripts/generate_scout_dialogue.py` and `generate_friction_dialogue.py` use a teacher prompt describing the intended voice, situation seeds, and [local Ollama calls](../README.md#local-ollama-workflows). A teacher system prompt shapes **training data**; that is different from imposing a persona system prompt on Scout at inference. Random seed 42 controls local selection, not guaranteed reproducibility of remote generation.
 
@@ -83,16 +83,20 @@ The repository includes Stoic letters and self-address (Seneca, Marcus Aurelius,
 
 Only **Seneca, Meditations, and Anne Frank** currently have `m2_*` entries in the dataset registry. Having 16 local text files and normalizer classes is not the same as having 16 activated datasets or a trained reflective module.
 
-`ReflectiveTextNormalizer`:
+### Building a fresh reflective generation
 
-- Strips recognized Gutenberg boundaries, normalizes Unicode/spacing, and invokes document-specific noise removal and natural-unit splitting.
-- Greedily packs units toward 2,048 tokens; minimum useful chunk is 64 tokens.
-- Windows oversized units with sentence/paragraph boundary heuristics unless the subclass chooses deferral.
-- Saves deferred intact units to `data/corpus/module2_future/`.
-- Rejects chunks flagged for boilerplate, length, low alphabetic ratio, suspicious word lengths, or poor sentence boundaries; writes a validation report.
-- Appends EOS only to accepted chunks.
+1. Keep prior raw and derived artifacts intact. Pre-register a **distinct versioned name** in the local dataset registry with the appropriate existing reflective normalizer. Supply the original raw `text` rows under that name, never prior chunks. A single dataset is `train`; a DatasetDict retains its splits. Use separate splits before normalization. Do not mark an old cache as a new generation.
+2. For a prepared raw directory, select the new name and run normalization once. A local file download already invokes this step. The source-specific splitter runs on each capped raw row. Every unit returned by that splitter has one outcome in `normalized/reports/<split>.jsonl`, with zero-based source row and unit coordinates and a reason. Inspect deferrals under `normalized/deferred/<split>.jsonl` and retain the original raw source. Empty cleaned units are skipped; invalid prose and embedded EOS are rejected. There must be an accepted unit in every published split.
+3. Each accepted row is a single cleaned unit: `source`, `chunk`, `boundary_version` (`reflective-unit-v1`) and `unit_id`. The ID hashes compact UTF-8 JSON `[dataset_name,split,source_row_index,unit_index,cleaned_text]` with non-ASCII preserved. No greedy joining, sliding overlap, suffix trimming or new EOS at normalization. The trainer alone builds overlapping context and labels.
+4. Check `normalized/manifest.json` and the report before using the planner. Select the new name explicitly. Tokenize once or allow the trainer to tokenize when that directory is absent. Tokens retain both provenance fields. `tokenized/manifest.json` must match the normalized manifest: dataset, version, split names, row counts and SHA-256 of the ordered, concatenated fixed-width ASCII unit IDs. The reader checks physical rows, not just the presence of a directory. This checks lineage, not authenticity or content quality.
+5. Publication uses a sibling staging directory and Linux atomic no-replace rename. Staging paths are never training inputs. A failed stage cannot replace a prior final directory. If a final stage is invalid or conflicts with an existing output, preserve it for investigation and choose a fresh destination. Do not delete a prior generation to force a retry. No automatic migration, selection of a new name or cleanup of interrupted staging paths.
 
-The 2,048-token preparation target exceeds the current model's 1,024-token setting. Training those chunks unchanged risks truncation in the current packer. Resolve context settings and inspect EOS-inclusive lengths before a reflective run. Report paths are derived from class names, which may differ from registry identifiers.
+### Processing budgets
+
+- Reflective source: up to 16 MiB UTF-8 per raw row. Existing splitters may materialize that row and its units. At the dataset library boundary a single row must be read before its size can be checked. Local files are read with a cap before decoding.
+- Cleaned units above 1 MiB are deferred before encoding. Below 64 tokens or above 16,384 tokens, defer intact; subclasses with `defer_oversized` use 2,048 as the upper bound. These are preparation limits, not model context sizes. A long accepted passage crosses training windows without acquiring artificial EOS markers.
+- DailyDialog, conversion and planning: 1 MiB per input text, file or retained group. The planner rejects oversize inputs with HTTP 422. DailyDialog filters before disk-backed grouping, orders by first surviving turn, and renders one complete group at a time. Sampling takes the first 50 accepted groups, not the first 50 source rows. Conversion sorts filenames on disk and writes a fresh `train/text` dataset. Existing speaker attribution policy is unchanged.
+- New derived Arrow writes: at most 64 records and 1 MiB of UTF-8 text fields per batch, including metadata. A single output above that payload cap fails rather than truncating. Reports and deferred text stream separately. Allow disk space for temporary SQLite indices and staging. Byte ceilings do **not** cap process RSS: tokenizer state, decoded objects, Arrow buffers, file mappings and filesystem cache add overhead.
 
 ## Corpus audit needed before stronger claims
 

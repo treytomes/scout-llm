@@ -39,13 +39,17 @@ class DatasetRepository:
         return self._DATASETS_PATH / name / "transformed"
 
     def status(self, name: str) -> DatasetStatus:
-        return Dataset(name).status()
+        return self.get_dataset(name).status()
 
     def list_datasets(self) -> list[DatasetStatus]:
-        return [self.status(info.name) for info in self.load_datasets()]
+        return [Dataset(info.name, info.normalizer).status() for info in self.load_datasets()]
 
     def get_dataset(self, name: str) -> Dataset:
-        return Dataset(name)
+        try:
+            normalizer = self.load_dataset_info(name).normalizer
+        except KeyError:
+            normalizer = None
+        return Dataset(name, normalizer)
 
     def normalize_dataset(self, name: str) -> None:
         info = self.load_dataset_info(name)

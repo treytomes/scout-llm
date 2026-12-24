@@ -2,7 +2,7 @@
 Normalizer for The Confessions of Saint Augustine (Gutenberg, Pusey translation).
 
 Structure: 13 Books headed "BOOK I", "BOOK II" etc. at the start of line.
-Each book is the natural unit. Books are long (~2000-5000 tokens) and will be windowed.
+Each book is the natural unit. Books are long (~2000-5000 tokens) and remain whole when eligible.
 """
 
 import re
