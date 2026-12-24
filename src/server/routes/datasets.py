@@ -6,6 +6,7 @@ from .models.dataset_preview import DatasetPreview
 from .models.training_plan_request import TrainingPlanRequest
 from ai_clients.tokenizer import load_tokenizer
 from corpus.dataset_repository import DatasetRepository
+from corpus.models import packed_chunk_dataset
 from workers.dataset_download_job_manager import DatasetDownloadJobManager
 
 
@@ -105,6 +106,10 @@ def preview_dataset(
             total_rows=total_rows,
             rows=rows,
         )
+    except KeyError as e:
+        raise HTTPException(422, detail=f"Unknown split {split_name!r} for {name!r}.") from e
+    except (FileExistsError, FileNotFoundError) as e:
+        raise HTTPException(422, detail=str(e)) from e
     except HTTPException:
         raise
     except Exception as e:
@@ -113,48 +118,38 @@ def preview_dataset(
 
 @api_router.post("/{name}/training_plan")
 def training_plan(name: str, req: TrainingPlanRequest):
+    model = repo.get_dataset(name)
+    if not model.exists():
+        raise HTTPException(status_code=404, detail="Dataset not downloaded.")
+
     try:
-        model = repo.get_dataset(name)
-        if not model.exists():
-            raise HTTPException(status_code=404, detail="Dataset not downloaded.")
+        info = repo.load_dataset_info(name)
+    except KeyError as e:
+        raise HTTPException(422, detail=f"No registered normalizer for {name!r}.") from e
 
-        tokenizer = load_tokenizer()
-        dataset = model.get_normalized(req.split_name)
+    try:
+        rows = model.get_normalized(req.split_name)
+    except KeyError as e:
+        raise HTTPException(422, detail=f"Unknown split {req.split_name!r} for {name!r}.") from e
+    except (FileExistsError, FileNotFoundError) as e:
+        raise HTTPException(422, detail=str(e)) from e
 
-        total_tokens = 0
-        batch: list[str] = []
-        BATCH_SIZE = 100_000
+    tokenizer = load_tokenizer()
+    try:
+        counts = packed_chunk_dataset.plan_rows(
+            rows, tokenizer, req.block_size,
+            normalizer=info.normalizer, dataset_name=name, split=req.split_name,
+        )
+    except ValueError as e:
+        raise HTTPException(422, detail=str(e)) from e
 
-        for row in dataset:
-            chunk = row.get("chunk", "")
-            if not chunk:
-                continue
-            batch.append(chunk)
-            if len(batch) >= BATCH_SIZE:
-                enc = tokenizer(batch, add_special_tokens=False, padding=False, truncation=False)
-                total_tokens += sum(len(ids) for ids in enc["input_ids"])
-                batch = []
-
-        if batch:
-            enc = tokenizer(batch, add_special_tokens=False, padding=False, truncation=False)
-            total_tokens += sum(len(ids) for ids in enc["input_ids"])
-
-        tokens_per_step = req.block_size * req.batch_size
-        steps_per_epoch = total_tokens / tokens_per_step if tokens_per_step > 0 else 0
-
-        return {
-            "dataset": name,
-            "split": req.split_name,
-            "total_tokens": total_tokens,
-            "vocab_size": tokenizer.vocab_size,
-            "sequence_length": req.block_size,
-            "batch_size": req.batch_size,
-            "tokens_per_step": tokens_per_step,
-            "training_samples": max(0, total_tokens // req.block_size),
-            "steps_per_epoch": steps_per_epoch,
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return {
+        **counts,
+        "dataset": name,
+        "split": req.split_name,
+        "vocab_size": tokenizer.vocab_size,
+        "sequence_length": req.block_size,
+        "batch_size": req.batch_size,
+        "tokens_per_step": req.block_size * req.batch_size,
+        "steps_per_epoch": (counts["training_samples"] + req.batch_size - 1) // req.batch_size,
+    }

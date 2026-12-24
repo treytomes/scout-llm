@@ -14,7 +14,6 @@ import datetime
 import logging
 import time
 import torch
-import torch.nn.functional as F
 from pathlib import Path
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR, CosineAnnealingLR, SequentialLR
@@ -23,7 +22,8 @@ from torch.utils.data import DataLoader
 import config
 from ai_clients.tokenizer import load_tokenizer
 from corpus.dataset_repository import DatasetRepository
-from corpus.models.packed_chunk_dataset import PackedChunkDataset
+from corpus.models.packed_chunk_dataset import PackedChunkDataset, require_training_source
+from .target_metrics import TargetMetrics, target_loss, validation_loss
 from model.loader import (
     load_checkpoint,
     load_fresh_model,
@@ -163,47 +163,32 @@ def _restore_phase0_training_state(checkpoint, optimizer, scheduler):
     return step
 
 
-# ─────────────────────────────────────────────────────────────
-# Validation
-# ─────────────────────────────────────────────────────────────
-
-@torch.no_grad()
-def validation_loss(model, loader, device, num_batches: int = 20):
-    """
-    Compute validation loss using a DataLoader built from the
-    dataset's validation split.
-    """
-
-    # Restoring model.train() recursively would re-enable dropout in Module 0.
-    modes = [(module, module.training) for module in model.modules()]
-    try:
-        model.eval()
-
-        total_loss = 0.0
-        count = 0
-
-        for batch in loader:
-            if count >= num_batches:
-                break
-
-            x = batch["input_ids"].to(device)
-            y = batch["labels"].to(device)
-
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-                logits = model(x)
-                loss = F.cross_entropy(
-                    logits.view(-1, logits.size(-1)),
-                    y.view(-1),
-                )
-
-            total_loss += loss.item()
-            count += 1
-    finally:
-        for module, training in modes:
-            module.training = training
-
-
-    return total_loss / max(count, 1)
+def _training_parts(repo, names, tokenizer, block_size):
+    """Check the whole selection before any automatic tokenization (#31)."""
+    if not names:
+        raise ValueError('Select at least one training dataset')
+    for name in names:
+        require_training_source(repo, name)
+    train_parts, val_parts = [], []
+    for name in names:
+        source = repo.get_dataset(name)
+        if not source.is_tokenized():
+            source.tokenize()
+        for split, parts in [('train', train_parts), ('validation', val_parts)]:
+            try:
+                rows = source.get_tokenized(split)
+            except KeyError as exc:
+                if split == 'validation':
+                    continue
+                raise ValueError(f'{name}/{split}: missing training split') from exc
+            dataset = PackedChunkDataset(rows, block_size, tokenizer=tokenizer,
+                                         dataset_name=name, split=split)
+            logger.info('%s/%s: %s', name, split, dataset.counts)
+            if len(dataset):
+                parts.append(dataset)
+            else:
+                logger.warning('%s/%s: no eligible validation targets; skipping', name, split)
+    return train_parts, val_parts
 
 
 # ─────────────────────────────────────────────────────────────
@@ -381,22 +366,8 @@ def run_training(
         repo = DatasetRepository()
         dataset_names = [dataset_name] if isinstance(dataset_name, str) else dataset_name
 
-        train_parts = []
-        val_parts = []
-
-        for name in dataset_names:
-            ds_model = repo.get_dataset(name)
-            if not ds_model.is_tokenized():
-                ds_model.tokenize()
-            train_parts.append(PackedChunkDataset(
-                ds_model.get_tokenized("train"),
-                block_size=model_config["block_size"],
-            ))
-            if "validation" in ds_model.get_split_names():
-                val_parts.append(PackedChunkDataset(
-                    ds_model.get_tokenized("validation"),
-                    block_size=model_config["block_size"],
-                ))
+        train_parts, val_parts = _training_parts(
+            repo, dataset_names, tokenizer, model_config['block_size'])
 
         train_dataset = ConcatDataset(train_parts) if len(train_parts) > 1 else train_parts[0]
         logger.info("Train dataset: %d blocks across %d source(s)", len(train_dataset), len(train_parts))
@@ -422,9 +393,9 @@ def run_training(
 
         step = start_step
 
-        start_time = time.time()
+        start_time = time.monotonic()
         last_log_time = start_time
-        accum_loss = 0.0
+        targets = TargetMetrics(start_time)
 
         logger.info("Training from step %d → %d", start_step, max_steps)
 
@@ -444,10 +415,7 @@ def run_training(
 
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
                 logits = model(x)
-                loss = F.cross_entropy(
-                    logits.view(-1, logits.size(-1)),
-                    y.view(-1),
-                )
+                loss, valid_count = target_loss(logits, y)
 
             loss.backward()
             if protected:
@@ -461,14 +429,14 @@ def run_training(
             if protected:
                 step += 1
 
-            accum_loss += loss.item()
+            targets.add(loss.item(), valid_count)
 
             # --------------------------------------------------
             # Logging
             # --------------------------------------------------
 
             if step % config.LOG_INTERVAL == 0:
-                now = time.time()
+                now = time.monotonic()
 
                 elapsed = now - start_time
                 interval = now - last_log_time
@@ -476,18 +444,14 @@ def run_training(
 
                 step_time = interval / max(config.LOG_INTERVAL, 1)
 
-                tokens_per_step = model_config["block_size"] * batch_size
-
-                tokens_per_sec = (
-                    tokens_per_step * config.LOG_INTERVAL
-                ) / max(interval, 1e-6)
+                tokens_per_sec = targets.rate(now)
 
                 remaining_steps = max_steps - step
                 eta = remaining_steps * step_time
 
                 current_lr = scheduler.get_last_lr()[0]
 
-                avg_loss = accum_loss / max(step - start_step + (0 if protected else 1), 1)
+                avg_loss = targets.average
 
                 val_loss = None
 
@@ -513,7 +477,7 @@ def run_training(
                 csv_file.flush()
 
                 logger.info(
-                    "step %d | loss %.4f | lr %.6f | %.0f tok/s",
+                    "step %d | loss %.4f | lr %.6f | %.0f valid targets/s",
                     step,
                     loss.item(),
                     current_lr,

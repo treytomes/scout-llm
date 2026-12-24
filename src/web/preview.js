@@ -6,18 +6,29 @@ const datasetName = params.get("name");
 let page = 0;
 let limit = 20;
 let totalRows = 0;
+let displayedSplit = null;
+let pageRequest = 0;
 
 async function loadPage() {
+  const request = ++pageRequest;
+  displayedSplit = null;
+  document.getElementById("planBtn").disabled = true;
+  document.getElementById("metaSplit").textContent = "Split: unknown";
+  document.getElementById("planTable").replaceChildren();
+  const query = new URLSearchParams({ limit, page });
+  if (params.has("split_name")) query.set("split_name", params.get("split_name"));
   let res, data;
   try {
     res = await fetch(
-      `/api/datasets/${datasetName}/preview?limit=${limit}&page=${page}`
+      `/api/datasets/${datasetName}/preview?${query}`
     );
     data = await res.json();
   } catch (err) {
+    if (request !== pageRequest) return;
     document.getElementById("metaDataset").textContent = `Error loading page: ${err.message}`;
     return;
   }
+  if (request !== pageRequest) return;
   if (!res.ok) {
     document.getElementById("metaDataset").textContent = `Error ${res.status}: ${data?.detail ?? res.statusText}`;
     return;
@@ -31,8 +42,11 @@ async function loadPage() {
   document.getElementById("metaDataset").textContent =
     `Dataset: ${data.name}`;
 
-  document.getElementById("metaSplit").textContent =
-    `Split: ${data.split_name ?? "unknown"}`;
+  if (typeof data.split_name === "string" && data.split_name.trim()) {
+    displayedSplit = data.split_name;
+    document.getElementById("metaSplit").textContent = `Split: ${displayedSplit}`;
+    document.getElementById("planBtn").disabled = false;
+  }
 
   document.getElementById("metaRows").textContent =
     `Rows: ${data.total_rows}`;
@@ -138,10 +152,12 @@ function renderPlanTable(data) {
     ["Dataset", data.dataset],
     ["Split", data.split],
     ["Total Tokens", formatNumber(data.total_tokens)],
+    ["Valid Targets", formatNumber(data.valid_targets)],
+    ["Ignored Labels", formatNumber(data.ignored_labels)],
     ["Vocabulary Size", formatNumber(data.vocab_size)],
     ["Sequence Length", formatNumber(data.sequence_length)],
     ["Batch Size", formatNumber(data.batch_size)],
-    ["Tokens / Step", formatNumber(data.tokens_per_step)],
+    ["Tokens / Step (nominal capacity)", formatNumber(data.tokens_per_step)],
     ["Training Samples", formatNumber(data.training_samples)],
     ["Steps / Epoch", formatNumber(data.steps_per_epoch)]
   ];
@@ -166,6 +182,8 @@ function renderPlanTable(data) {
 }
 
 async function generatePlan() {
+  if (!displayedSplit) return;
+  const request = pageRequest;
   const blockSize = Number(document.getElementById("blockSizeInput").value);
   const batchSize = Number(document.getElementById("batchSizeInput").value);
 
@@ -174,15 +192,20 @@ async function generatePlan() {
     res = await fetch(`/api/datasets/${datasetName}/training_plan`, {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ block_size: blockSize, batch_size: batchSize })
+      body: JSON.stringify({ block_size: blockSize, batch_size: batchSize, split_name: displayedSplit })
     });
     data = await res.json();
   } catch (err) {
+    if (request !== pageRequest) return;
     alert(`Training plan failed: ${err.message}`);
     return;
   }
+  if (request !== pageRequest) return;
   if (!res.ok) {
-    alert(`Training plan error ${res.status}: ${data?.detail ?? res.statusText}`);
+    const detail = Array.isArray(data?.detail)
+      ? data.detail.map(error => `${error.loc.at(-1)}: ${error.msg}`).join("; ")
+      : data?.detail ?? res.statusText;
+    alert(`Training plan error ${res.status}: ${detail}`);
     return;
   }
   renderPlanTable(data);

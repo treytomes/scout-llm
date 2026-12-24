@@ -109,8 +109,8 @@ class Dataset:
     def tokenize(self) -> None:
         """
         Tokenize all normalized dataset splits and persist the tokenized dataset.
-        EOS is embedded in the chunk text by normalizers as '</s>', which encodes
-        to the correct token ID — no separate append needed.
+        Store raw encodings without automatic special tokens. The trainer and
+        planner validate each document and supply a virtual terminal EOS.
         """
         if not self._path_normalized.exists():
             raise FileExistsError("Dataset has not been normalized.")
@@ -122,6 +122,8 @@ class Dataset:
 
         def tokenize_row(row):
             text = row.get("chunk")
+            if not isinstance(text, str):
+                raise ValueError(f"{self.name}: expected normalized chunk text")
             if not text:
                 return {"tokens": []}
 
@@ -159,27 +161,23 @@ class Dataset:
         return data[split_name]
  
     
+    @staticmethod
+    def _select_split(data, split_name):
+        if isinstance(data, datasets.Dataset):
+            if split_name != 'train':
+                raise KeyError(split_name)
+            return data
+        return data[split_name]
+
     def get_normalized(self, split_name: str = "train") -> datasets.Dataset:
         if not self._path_normalized.exists():
             raise FileExistsError("Dataset has not been normalized.")
-        data = datasets.load_from_disk(self._path_normalized)
-        if isinstance(data, datasets.Dataset):
-            return data
-        
-        # `data` must be a a `datasets.DatasetDict`.
-        return data[split_name] 
-    
+        return self._select_split(datasets.load_from_disk(self._path_normalized), split_name)
 
     def get_tokenized(self, split_name: str = "train") -> datasets.Dataset:
         if not self._path_tokenized.exists():
             raise FileNotFoundError("Dataset has not been tokenized.")
-        data = datasets.load_from_disk(self._path_tokenized)
-        if isinstance(data, datasets.Dataset):
-            return data
-        
-        # `data` must be a a `datasets.DatasetDict`.
-        return data[split_name]
-   
+        return self._select_split(datasets.load_from_disk(self._path_tokenized), split_name)
 
     def get_rows(self, is_raw: bool, split_name: str, limit: int, page: int) -> list[dict]:
         data = self.get_raw(split_name) if is_raw else self.get_normalized(split_name)
