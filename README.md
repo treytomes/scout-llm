@@ -140,6 +140,40 @@ Conversations are saved automatically and listed in the sidebar. Click a convers
 
 ---
 
+### Reading the training plan
+
+The planner estimates a fresh encoding of the displayed normalized split, not a
+possibly stale token cache. A single dataset exposes only `train`. For a dataset
+with named splits, the selected split must exist. The main trainer treats each
+registered whole-story or whole-dialogue row as an independent document. It
+never joins neighboring documents, even when a batch has room. Legacy reflective
+chunks can contain several units or overlapping fragments: keep them intact.
+Reflective training and automatic tokenization by the trainer are blocked until
+fresh, provenance-preserving normalization is available (issue #31).
+
+- **Total tokens** counts the raw encoding without automatic special tokens.
+  One virtual terminal EOS is added only if absent. Empty and EOS-only rows
+  produce no samples. Internal or repeated EOS is an error, not a split hint.
+- **Valid targets** counts each token after the first, including terminal EOS,
+  exactly once per pass. For example, `[1, 2, 3]` with a distinct EOS produces
+  three targets: `2`, `3`, EOS. The stored row is unchanged.
+- **Block size** B is unshifted. Each independent window has B−1 prediction
+  positions. Long rows carry one previous token by default; the dataset's
+  `carry_tokens` option can supply more context without scoring it twice.
+  **Ignored labels** (−100) cover padding and previously scored context only.
+  Input padding uses 0, but a genuine target ID 0 still contributes to loss.
+- **Samples** counts windows. **Steps per epoch** rounds samples divided by
+  batch size up to include the last partial batch. B × batch size is nominal
+  capacity, not a count of scored tokens. More isolation may increase padding.
+
+`loss` is the current batch mean over valid targets. `avg_loss` weights every
+valid target equally across the current run; `val_loss` does the same across the
+validation batches actually evaluated (up to 20 by default). Empty training splits
+are rejected. Validation splits without targets are skipped with a warning; no
+usable validation means no validation value. `tokens_per_sec` now counts valid
+targets per elapsed logging interval. Older logs used nominal tokens per second;
+neither throughput nor losses are directly comparable across this change.
+
 ### Training (`/training/`)
 
 The Training dashboard is where you start and monitor training runs.
@@ -155,7 +189,7 @@ Training runs in the background. The dashboard polls for updates and shows:
 
 - **Status indicator** — green pulse when training is active
 - **Progress bar** — steps completed out of target
-- **Live metrics** — current step, train loss, validation loss, tokens/sec, estimated time remaining
+- **Live metrics** — current step, train loss, validation loss, valid targets/sec, estimated time remaining
 - **Loss chart** — plots train loss (blue) and validation loss (green) over time
 
 To stop a run early, click **Stop**.

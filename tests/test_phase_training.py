@@ -16,7 +16,7 @@ from train import train
 def tiny(monkeypatch, tmp_path):
     cfg = dict(dim=16, layer=2, heads=2, dropout=0.15, mlp_ratio=2, block_size=8)
     token = SimpleNamespace(vocab_size=24, get_vocab=lambda: {str(i): i for i in range(24)},
-                            all_special_ids=[0, 1], name_or_path=config.TOKENIZER_NAME)
+                            all_special_ids=[0, 1, 23], eos_token_id=23, name_or_path=config.TOKENIZER_NAME)
     for k, v in dict(MODEL_TINYSTORIES=cfg, MODEL_CONVERSATIONAL=dict(cfg, layer=1, dropout=0.1),
                      BLOCK_SIZE=8, CHECKPOINT_DIR=tmp_path, TRAINING_LOG_DIR=tmp_path,
                      NUM_WORKERS=0, LOG_INTERVAL=1, SAVE_INTERVAL=2).items():
@@ -25,7 +25,9 @@ def tiny(monkeypatch, tmp_path):
         monkeypatch.setattr(mod, 'load_tokenizer', lambda: token)
     data = SimpleNamespace(is_tokenized=lambda: True, get_split_names=lambda: ['train', 'validation'],
                            get_tokenized=lambda split: [{'tokens': list(range(8))}] * 2)
-    monkeypatch.setattr(train, 'DatasetRepository', lambda: SimpleNamespace(get_dataset=lambda _: data))
+    info = SimpleNamespace(normalizer='TinyStoriesNormalizer')
+    monkeypatch.setattr(train, 'DatasetRepository', lambda: SimpleNamespace(
+        get_dataset=lambda _: data, load_dataset_info=lambda _: info))
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     compile_model = torch.compile
     monkeypatch.setattr(torch, 'compile', lambda m: compile_model(m, backend='eager'))
