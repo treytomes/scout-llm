@@ -209,6 +209,8 @@ Each developmental phase introduces a new transformer module:
 
 1. **Module 0** — Language bootstrapping on TinyStories (frozen)
 2. **Module 1** — Conversational voice on Scout-generated dialogues (current)
-3. **Module 2+** — Planned: reflective and inner voice layers
+3. **Module 2** — Planned: first-person speech. An internal voice is a separate proposed pathway, not this module’s training objective.
 
 The tokenizer, embedding dimensions (512), and vocabulary are fixed across all phases.
+
+See [Rebuilding Scout from scratch](docs/Scout_Reconstruction.md) for the Module 0 control experiment and a feasibility study for first-person training data.
