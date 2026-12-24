@@ -1,5 +1,6 @@
 # cli.py
 
+from contextlib import closing
 import logging
 import time
 import typer
@@ -107,7 +108,7 @@ def train(
                 max_steps, lr, min_lr, warmup_steps, reset_optimizer)
 
     try:
-        for metrics in run_training(
+        with closing(run_training(
             dataset_name=dataset,
             model_config=model_config,
             batch_size=batch_size,
@@ -116,11 +117,14 @@ def train(
             min_lr=min_lr,
             warmup_steps=warmup_steps,
             reset_optimizer=reset_optimizer,
-        ):
-            pass
+        )) as stream:
+            for _ in stream:
+                pass
 
-    except Exception:
+    except Exception as exc:
         logger.exception("Training job failed")
+        typer.echo(f"Training job failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
     else:
         logger.info("Training job finished")

@@ -9,6 +9,7 @@ Handles:
 • validation
 """
 
+from contextlib import nullcontext
 import csv
 import datetime
 import logging
@@ -23,6 +24,7 @@ import config
 from ai_clients.tokenizer import load_tokenizer
 from corpus.dataset_repository import DatasetRepository
 from corpus.models.packed_chunk_dataset import PackedChunkDataset, require_training_source
+from .ownership import Writer
 from .phase0_progress import VERSION as PHASE0_PROGRESS, restore_progress, warmup_factor
 from .target_metrics import TargetMetrics, target_loss, validation_loss
 from model.loader import (
@@ -173,17 +175,18 @@ def get_now():
     return datetime.datetime.now(datetime.UTC)
 
 
-def build_log_path(prefix="training"):
-    today = get_now().strftime("%Y-%m-%d")
-    idx = 1
+def build_log_path(directory, date, index):
+    return directory / f"training_{date}_{index}.csv"
 
+
+def open_training_log(directory, date):
+    index = 1
     while True:
-        path = config.TRAINING_LOG_DIR / f"{prefix}_{today}_{idx}.csv"
-
-        if not path.exists():
-            return path
-
-        idx += 1
+        path = build_log_path(directory, date, index)
+        try:
+            return open(path, "x", encoding="utf-8", newline="")
+        except FileExistsError:
+            index += 1
 
 
 def validate_freeze_request(active_phase1, freeze_modules, freeze_language_core):
@@ -209,9 +212,9 @@ def _classify(directory, tokenizer, require_phase1):
     return active
 
 
-def check_calibration_source():
+def check_calibration_source(directory=None):
     """Check before scoring; the trainer independently rechecks before use."""
-    _classify(Path(config.CHECKPOINT_DIR), load_tokenizer(), require_phase1=True)
+    _classify(Path(directory or config.CHECKPOINT_DIR), load_tokenizer(), require_phase1=True)
 
 
 def _phase0(directory, tokenizer, model_config, device,
@@ -298,12 +301,23 @@ def run_training(
     freeze_modules: list = None,   # e.g. [0] to freeze module 0 before training
     freeze_language_core: bool = False,
     stop_flag: list = None,
-    *, require_phase1: bool = False,
+    *, require_phase1: bool = False, _owner: Writer = None,
 ):
+    """Reserve on first iteration. Close an abandoned iterator explicitly."""
+    reservation = Writer(config.CHECKPOINT_DIR) if _owner is None else nullcontext(_owner)
+    with reservation as owner, owner.training() as directory:
+        if require_phase1 and Path(config.CHECKPOINT_DIR).resolve() != directory:
+            raise ValueError('Phase 1 checkpoint directory changed during calibration; retry with the original set.')
+        return (yield from _run_owned(directory, dataset_name, model_config, batch_size, max_steps,
+                                     lr, min_lr, warmup_steps, reset_optimizer, freeze_modules,
+                                     freeze_language_core, stop_flag, require_phase1))
+
+
+def _run_owned(checkpoint_dir, dataset_name, model_config, batch_size, max_steps,
+               lr, min_lr, warmup_steps, reset_optimizer, freeze_modules,
+               freeze_language_core, stop_flag, require_phase1):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("Device: %s", device)
-
-    checkpoint_dir = Path(config.CHECKPOINT_DIR)
 
     tokenizer = load_tokenizer()
     logger.info("Tokenizer loaded.")
@@ -332,9 +346,7 @@ def run_training(
     # CSV logging
     # --------------------------------------------------
 
-    metrics_path = build_log_path()
-
-    with open(metrics_path, "a", newline="") as csv_file:
+    with open_training_log(config.TRAINING_LOG_DIR, get_now().date().isoformat()) as csv_file:
         csv_writer = csv.DictWriter(
             csv_file,
             fieldnames=[
@@ -495,3 +507,7 @@ def run_training(
         if protected or (step > start_step and step % config.SAVE_INTERVAL != 0):
             save_checkpoint(checkpoint_dir, step, model, optimizer, scheduler, save_cfg,
                             phase0_training=not protected)
+
+    # Only a cooperative stop before the target is cancellation. A late
+    # request during the final save cannot change a completed run's outcome.
+    return step < max_steps

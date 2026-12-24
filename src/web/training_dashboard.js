@@ -60,11 +60,13 @@ function applyStatus(status) {
     observe(status.latest_metrics);
     if (status.completed) {
         attached = stopping = false;
-        controls("terminal", status.error ? "Stopped with error" : `Completed — ${status.dataset}`,
-                 status.error || actionError);
+        const outcome = status.state === "cancelled" ? "Cancelled" : "Completed";
+        controls("terminal", status.error ? "Stopped with error" : `${outcome} — ${status.dataset}`,
+                 [...new Set([actionError, status.error].filter(Boolean))].join(" · "));
         loadTrainingLogs();
         return;
     }
+    if (status.state === "stopping") stopping = true;
     if (!status.running && !stopping) {
         controls("queued", "Waiting for training to start…", actionError);
         return;

@@ -14,6 +14,7 @@ import tempfile
 import torch
 
 import config
+from .ownership import Writer
 from .foundation import compare_protected, strict_model
 
 
@@ -168,7 +169,11 @@ def _commit(directory, operation, files):
 
 
 def prepare(directory, tokenizer):
-    directory = Path(directory)
+    with Writer(directory) as owner:
+        return _prepare(owner.directory, tokenizer)
+
+
+def _prepare(directory, tokenizer):
     meta = _metadata(directory)
     if not _ordinary(directory, meta):
         raise ValueError('Existing Phase 1 artifacts or metadata; refusing to overwrite baselines')
@@ -235,7 +240,11 @@ def _latest_digest(directory, meta, reference):
 
 
 def activate(directory, tokenizer):
-    directory = Path(directory)
+    with Writer(directory) as owner:
+        return _activate(owner.directory, tokenizer)
+
+
+def _activate(directory, tokenizer):
     meta = _metadata(directory)
     reference, start, digest = _baselines(directory, meta)
     if _latest_digest(directory, meta, reference) != meta[START]['reference_sha256']:
