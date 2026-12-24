@@ -148,8 +148,7 @@ with named splits, the selected split must exist. The main trainer treats each
 registered whole-story or whole-dialogue row as an independent document. It
 never joins neighboring documents, even when a batch has room. Legacy reflective
 chunks can contain several units or overlapping fragments: keep them intact.
-Reflective training and automatic tokenization by the trainer are blocked until
-fresh, provenance-preserving normalization is available (issue #31).
+Use a [fresh reflective generation](docs/Training_Corpus_and_Stages.md#building-a-fresh-reflective-generation) instead. Planning requires verified normalized output. Training requires matching verified tokenized output; the trainer can create that stage if absent.
 
 - **Total tokens** counts the raw encoding without automatic special tokens.
   One virtual terminal EOS is added only if absent. Empty and EOS-only rows

@@ -7,6 +7,8 @@ from datasets import load_dataset, Dataset
 
 import config
 from corpus.normalizers.dataset_normalizer import IDatasetNormalizer
+from corpus.normalizers.reflective_text_normalizer import ReflectiveTextNormalizer
+from corpus.bounded import MAX_RAW_BYTES, MAX_BYTES, fresh_stage
 
 
 class DatasetDownloadJob:
@@ -38,12 +40,12 @@ class DatasetDownloadJob:
     def _run(self) -> None:
         dataset_dir = config.DATASETS_PATH / self.name
         raw_dir = dataset_dir / "raw"
-        raw_dir.mkdir(parents=True, exist_ok=True)
 
         try:
             if self.local_path:
                 self._load_local(raw_dir)
             else:
+                raw_dir.mkdir(parents=True, exist_ok=True)
                 self._load_huggingface(raw_dir)
 
             self._normalize()
@@ -77,12 +79,16 @@ class DatasetDownloadJob:
             raise FileNotFoundError(f"Local file not found: {src}")
 
         print(f"Loading local file: {src}")
-        text = src.read_text(encoding="utf-8", errors="replace")
-        self.total_bytes = src.stat().st_size
-
-        ds = Dataset.from_dict({"text": [text]})
-        print(f"Saving raw dataset to {raw_dir}")
-        ds.save_to_disk(raw_dir)
+        limit = MAX_RAW_BYTES if isinstance(self.normalizer, ReflectiveTextNormalizer) else MAX_BYTES
+        with src.open('rb') as stream:
+            payload = stream.read(limit + 1)
+        self.total_bytes = max(len(payload), src.stat().st_size)
+        if self.total_bytes > limit:
+            raise ValueError(f'{src}: {self.total_bytes} bytes exceeds limit {limit}')
+        text = payload.decode('utf-8')
+        # A local reflective file is one capped raw source row, not a normalized batch.
+        with fresh_stage(raw_dir) as stage:
+            Dataset.from_dict({'text': [text]}).save_to_disk(stage)
 
     def _normalize(self) -> None:
         from corpus.dataset_repository import DatasetRepository

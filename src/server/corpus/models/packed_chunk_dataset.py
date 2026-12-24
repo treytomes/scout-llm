@@ -1,5 +1,6 @@
 """One logical document per row; only the trainer constructs overlapping windows."""
 from array import array
+from contextlib import nullcontext
 from bisect import bisect_right
 from dataclasses import dataclass
 import re
@@ -8,7 +9,8 @@ import torch
 from torch.utils.data import Dataset
 
 from ai_clients.tokenizer import load_tokenizer
-from corpus import normalizers
+from corpus import normalizers, reflective_stages
+from corpus.bounded import check_text, unique_ids
 from corpus.normalizers.reflective_text_normalizer import ReflectiveTextNormalizer
 
 WHOLE_DOCUMENTS = frozenset({
@@ -34,8 +36,11 @@ def require_training_source(repo, name):
     except KeyError as exc:
         raise ValueError(f'{name}: dataset has no registered normalizer') from exc
     if reflective_source(normalizer):
-        raise ValueError(f'{name}: reflective training disabled until #31; preserve old files '
-                         'and rebuild from original sources with fresh normalization')
+        # Validate the entire selection before the trainer can auto-tokenize
+        # anything. A directory or row flag by itself is not a generation.
+        from .dataset import Dataset as CorpusDataset
+        path = CorpusDataset._root / name
+        reflective_stages.verify(path, tokenized=(path / 'tokenized').exists())
 
 
 def validate_unit(row, seen, location, *, tokenized):
@@ -98,17 +103,16 @@ def plan_rows(rows, tokenizer, block_size, *, normalizer, dataset_name, split):
     location = f'{dataset_name}/{split}'
     eos, size = _settings(tokenizer, block_size, 1, location)
     reflective = reflective_source(normalizer)
-    seen = set()
     counts = RowCounts()
-    for i, row in enumerate(rows):
-        where = f'{location} row {i}'
-        if reflective:
-            validate_unit(row, seen, where, tokenized=False)
-        text = row.get('chunk')
-        if not isinstance(text, str):
-            raise ValueError(f'{where}: expected normalized chunk text')
-        ids = tokenizer.encode(text, add_special_tokens=False) if text else []
-        counts.add(ids, eos, size, block_size, 1, where)
+    with (unique_ids() if reflective else nullcontext()) as seen:
+        for i, row in enumerate(rows):
+            where = f'{location} row {i}'
+            if reflective:
+                validate_unit(row, seen, where, tokenized=False)
+            text = row.get('chunk')
+            check_text(text, where)
+            ids = tokenizer.encode(text, add_special_tokens=False) if text else []
+            counts.add(ids, eos, size, block_size, 1, where)
     if not counts.valid_targets:
         raise ValueError(f'{location}: no eligible targets')
     return dict(total_tokens=counts.total_tokens, training_samples=counts.training_samples,

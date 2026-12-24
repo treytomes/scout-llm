@@ -6,7 +6,7 @@ Each book contains numbered sections beginning with Roman numerals inline:
   "I. Of my grandfather Verus I have learned..."
   "II. Of him that brought me up..."
 
-Each section is the natural unit. Short sections get packed together.
+Each section is the natural unit. Short sections are deferred separately.
 """
 
 import re

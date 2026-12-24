@@ -2,7 +2,7 @@
 Normalizer for The Varieties of Religious Experience by William James (Gutenberg).
 
 Structure: 20 lectures headed "LECTURE I. RELIGION AND NEUROLOGY." etc.
-Lectures are long (often 5000-15000 tokens) and will be windowed with overlap.
+Lectures are long (often 5000-15000 tokens) and remain whole when eligible.
 """
 
 import re

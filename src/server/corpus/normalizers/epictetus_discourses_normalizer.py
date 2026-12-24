@@ -6,7 +6,7 @@ Structure: Two parts:
      own line ("I.", "II." etc.)
   2. The Encheiridion — similarly sectioned with Roman numerals on their own lines.
 
-Each numbered section is the natural unit. Short sections get packed.
+Each numbered section is the natural unit. Short sections are deferred.
 """
 
 import re

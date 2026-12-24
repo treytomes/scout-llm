@@ -3,8 +3,7 @@ Normalizer for Seneca's Letters to Lucilius (jamescalam/stoic-corpus extraction)
 
 The source file has 124 letters separated by "---" markers, each ending with
 "Farewell." The letters are already in English prose and free of Gutenberg
-boilerplate. Most letters are 500–2000 tokens — well within MAX_TOKENS — so
-packing is minimal and windowing is rarely needed.
+boilerplate. Each eligible letter stays whole; letters over 2,048 tokens are deferred.
 """
 
 import re
