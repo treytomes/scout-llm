@@ -91,6 +91,7 @@ class LoRALinear(nn.Module):
 
         self.base = base
         self.rank = rank
+        self.alpha = alpha
         self.scale = alpha / rank
 
         # Resolve the innermost Linear to get weight shape
@@ -100,8 +101,8 @@ class LoRALinear(nn.Module):
         in_f  = inner.weight.shape[1]
         out_f = inner.weight.shape[0]
 
-        self.lora_A = nn.Parameter(torch.empty(rank, in_f))
-        self.lora_B = nn.Parameter(torch.zeros(out_f, rank))
+        self.lora_A = nn.Parameter(inner.weight.new_empty(rank, in_f))
+        self.lora_B = nn.Parameter(inner.weight.new_zeros(out_f, rank))
 
         # Kaiming uniform on A, zeros on B → adapter starts as identity delta
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
