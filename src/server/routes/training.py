@@ -1,6 +1,6 @@
 # routes/training.py
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 import config
@@ -35,7 +35,8 @@ class StartTrainingRequest(BaseModel):
 
 @view_router.get("/")
 def index():
-    return FileResponse(config.WEB_DIR / "training_dashboard.html")
+    page = (config.WEB_DIR / "training_dashboard.html").read_text(encoding="utf-8")
+    return HTMLResponse(page.replace("{{MIN_LR}}", str(config.MIN_LR)))
 
 
 @api_router.post("/start")
