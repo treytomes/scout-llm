@@ -28,6 +28,27 @@ Voice calibration checks active Phase 1 before scoring and at trainer entry. A
 late refusal does not undo earlier scoring or dataset preparation. `--dry-run`
 can still score, filter and update the score cache without a checkpoint.
 
+### Phase 0 checkpoint progress
+
+`step` counts completed optimizer and scheduler updates since initialization or
+explicit reset. `max_steps` is the absolute target: resuming at 2 with a target
+of 5 runs three more updates. Logs and periodic saves use completed counts.
+Older Phase 0 logs started at zero and periodic snapshots could be one update
+ahead of their labels. Never infer progress from a filename or add one by hand.
+
+New Phase 0 trainer snapshots have top-level `progress_version: "phase0-updates-v1"`.
+Keep `latest.pt` with its matching `metadata.json` entry. Ordinary resume checks
+the saved count, initialized AdamW counters and scheduler state. Older unmarked
+snapshots can resume without a sidecar entry if their progress is consistent;
+when present, the entry must agree. A run that makes no updates does not write
+checkpoints or metadata. Finishing on a save boundary publishes only once.
+
+If resume fails, preserve the original directory. Restore a known-good set or,
+for otherwise admissible weights, use **Reset optimizer** (`reset_optimizer=True`)
+on a separate working copy. This discards training progress and starts a new
+schedule at zero; it neither repairs history nor makes legacy weights eligible
+for transition. Correct counts do not restore shuffled sample order or RNG state.
+
 ## .NET port
 
 The [TorchSharp branch](https://github.com/treytomes/scout-llm/tree/feature/dotnet) preserves both C# projects (`Scout` and `ScoutV0`), their guide, and the Python checkpoint and comparison tools.
