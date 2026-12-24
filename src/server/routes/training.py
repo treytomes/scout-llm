@@ -4,7 +4,8 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 import config
-from train.training_job_manager import TrainingJobManager
+from train.training_job_manager import LaunchError, TrainingJobManager
+from train.ownership import WriterBusy
 from train.training_log_repository import TrainingLogRepository
 
 
@@ -41,32 +42,33 @@ def index():
 
 @api_router.post("/start")
 def start_training(req: StartTrainingRequest):
-    if training_manager.job and training_manager.job.running:
-        raise HTTPException(status_code=409, detail="Training already running")
-
     model_cfg = _MODEL_CONFIGS.get(req.module_config)
     if model_cfg is None:
         raise HTTPException(status_code=400, detail=f"Unknown module_config: {req.module_config}")
 
-    training_manager.start_training(
-        dataset_name=req.dataset_name,
-        model_config=model_cfg,
-        batch_size=req.batch_size,
-        max_steps=req.max_steps,
-        lr=req.lr,
-        warmup_steps=req.warmup_steps,
-        reset_optimizer=req.reset_optimizer,
-        freeze_modules=req.freeze_modules,
-        freeze_language_core=req.freeze_language_core,
-    )
+    try:
+        training_manager.start_training(
+            dataset_name=req.dataset_name,
+            model_config=model_cfg,
+            batch_size=req.batch_size,
+            max_steps=req.max_steps,
+            lr=req.lr,
+            warmup_steps=req.warmup_steps,
+            reset_optimizer=req.reset_optimizer,
+            freeze_modules=req.freeze_modules,
+            freeze_language_core=req.freeze_language_core,
+        )
+    except WriterBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LaunchError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     return {"status": "started"}
 
 
 @api_router.post("/stop")
 def stop_training():
-    if not training_manager.job or not training_manager.job.running:
+    if not training_manager.stop():
         raise HTTPException(status_code=409, detail="No training job running")
-    training_manager.stop()
     return {"status": "stopping"}
 
 

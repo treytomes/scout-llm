@@ -28,6 +28,38 @@ Voice calibration checks active Phase 1 before scoring and at trainer entry. A
 late refusal does not undo earlier scoring or dataset preparation. `--dry-run`
 can still score, filter and update the score cache without a checkpoint.
 
+### One writer per checkpoint directory
+
+Use a **single web control process** on Linux with a local filesystem supporting
+advisory directory locks. Web training, `cli.py train`, direct `run_training`,
+non-dry calibration and Phase 1 preparation/activation participate. A directory
+and its symlink aliases share one reservation. Distinct directories can run
+independently, with exclusive CSV creation even in a shared log folder. This
+does not isolate GPU memory or dataset preparation. **Do not run dream or export
+writers concurrently**: those paths and external tools do not participate yet.
+Do not move or replace the directory while a writer owns it.
+
+A successful web start means queued, not trained. Status and Stop belong to
+this web process only. HTTP 409 means a competing start or no local running job
+to stop. Check the owning process before manually retrying; local idle does not
+prove the directory is available. A launch error (500) releases the reservation;
+inspect the diagnostic and directory permissions before retrying. The training
+CLI exits nonzero on contention, startup, training or final-save failure.
+
+Stop is available while running, not while queued. It requests a cooperative
+stop and keeps ownership through final publication and cleanup. A second Stop
+while stopping is harmless. Wait for `completed`, `cancelled` or `failed`:
+reaching the target still counts as completion, and save failures take priority.
+Calibration owns the directory even while scoring and preparing data, except in
+scoring-only dry runs. There is no forced unlock. Process exit releases the lock,
+not a publication marker: preserve interrupted files and restore a verified set
+rather than deleting a marker to force a restart.
+
+Direct Python callers acquire on first iteration and hold ownership across
+metric yields. Use `with contextlib.closing(run_training(...)) as stream:` if
+leaving early. Closing releases ownership but does not promise a final save;
+for cooperative shutdown set the stop flag and exhaust the stream.
+
 ### Dashboard schedule and metrics
 
 The dashboard sends the displayed settings even with reset unchecked. Fresh

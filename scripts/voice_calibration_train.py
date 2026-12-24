@@ -301,7 +301,7 @@ def prepare_dataset(filtered_dataset) -> str:
     return dataset_name
 
 
-def run_calibration_training(dataset_name: str, steps: int, lr: float):
+def run_calibration_training(dataset_name: str, steps: int, lr: float, *, _owner=None):
     import config
     from train.train import run_training
 
@@ -325,6 +325,7 @@ def run_calibration_training(dataset_name: str, steps: int, lr: float):
         warmup_steps=min(50, steps // 8),
         reset_optimizer=True,
         require_phase1=True,
+        _owner=_owner,
     ):
         step = metrics.get("step", 0)
         if step % config.LOG_INTERVAL == 0:
@@ -368,13 +369,21 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
 
-    if not args.dry_run:
-        from train.train import check_calibration_source
-        try:
-            check_calibration_source()
-        except (ValueError, RuntimeError, OSError) as exc:
-            parser.error(str(exc))
+    if args.dry_run:
+        return _calibrate(args, options, parser, None)
 
+    import config
+    from train.ownership import Writer
+    from train.train import check_calibration_source
+    try:
+        with Writer(config.CHECKPOINT_DIR) as owner:
+            check_calibration_source(owner.directory)
+            return _calibrate(args, options, parser, owner)
+    except (ValueError, RuntimeError, OSError) as exc:
+        parser.error(str(exc))
+
+
+def _calibrate(args, options, parser, owner):
     # Load raw corpus
     raw_path = PROJECT_ROOT / "data" / "datasets" / "tinystories_dialogue" / "raw" / "train"
     from datasets import load_from_disk
@@ -402,10 +411,7 @@ def main():
     dataset_name = prepare_dataset(filtered)
 
     # Train
-    try:
-        run_calibration_training(dataset_name, args.steps, args.lr)
-    except (ValueError, RuntimeError, OSError) as exc:
-        parser.error(str(exc))
+    run_calibration_training(dataset_name, args.steps, args.lr, _owner=owner)
 
 
 if __name__ == "__main__":
