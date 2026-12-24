@@ -8,6 +8,10 @@ from .publication import _metadata
 VERSION = 'phase0-updates-v1'
 
 
+def warmup_factor(length):
+    return lambda step: min(1.0, (step + 1) / length)
+
+
 def progress_step(checkpoint, metadata):
     step = checkpoint.get('step')
     if type(step) is not int or step < 0:
@@ -105,6 +109,10 @@ def restore_progress(directory, checkpoint, model, optimizer, scheduler):
         _validate_adam(checkpoint['optimizer'], model, optimizer, step, peak, rate)
         optimizer.load_state_dict(checkpoint['optimizer'])
         scheduler.load_state_dict(checkpoint['scheduler'])
+        # LambdaLR serializes a plain function as None. Loading the milestone
+        # alone would still run the caller's warmup closure on the next step.
+        milestone, = checkpoint['scheduler']['_milestones']
+        scheduler._schedulers[0].lr_lambdas = [warmup_factor(milestone)]
     except (KeyError, IndexError, AttributeError, TypeError, ValueError, RuntimeError, OverflowError) as exc:
         raise ValueError(f'Invalid Phase 0 progress: {exc}. Preserve the original files and restore a '
                          'known-good set, or use reset_optimizer=True with admissible weights.') from exc

@@ -23,7 +23,7 @@ import config
 from ai_clients.tokenizer import load_tokenizer
 from corpus.dataset_repository import DatasetRepository
 from corpus.models.packed_chunk_dataset import PackedChunkDataset, require_training_source
-from .phase0_progress import VERSION as PHASE0_PROGRESS, restore_progress
+from .phase0_progress import VERSION as PHASE0_PROGRESS, restore_progress, warmup_factor
 from .target_metrics import TargetMetrics, target_loss, validation_loss
 from model.loader import (
     load_checkpoint,
@@ -43,7 +43,7 @@ logger = logging.getLogger(config.LOGGER_NAME)
 def build_scheduler(optimizer, total_steps, warmup_steps, min_lr):
     warmup = LambdaLR(
         optimizer,
-        lr_lambda=lambda step: min(1.0, (step + 1) / warmup_steps),
+        lr_lambda=warmup_factor(warmup_steps),
     )
 
     cosine = CosineAnnealingLR(

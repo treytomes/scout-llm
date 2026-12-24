@@ -28,6 +28,24 @@ Voice calibration checks active Phase 1 before scoring and at trainer entry. A
 late refusal does not undo earlier scoring or dataset preparation. `--dry-run`
 can still score, filter and update the score cache without a checkpoint.
 
+### Dashboard schedule and metrics
+
+The dashboard sends the displayed settings even with reset unchecked. Fresh
+Phase 0 and explicit resets use the entered rate (at least `MIN_LR`) and warmup.
+The dashboard defaults to `5e-5`, **50** warmup steps, batch size 8 and a stop
+target of 400. Previously the omitted warmup silently used the server default
+of 30. Use positive whole numbers for counts; a short run can end during warmup.
+
+**Reset optimizer is checked by default.** Uncheck it to resume an existing run.
+Ordinary resume in either phase keeps the saved schedule, including warmup and
+cosine decay. Changing the absolute stop target does not rescale that schedule.
+Reset discards optimizer progress and starts a new schedule at step zero.
+
+Wait for the dashboard to confirm job status before retrying a failed request.
+Live metrics show observed steps only; polling can miss intermediate points.
+Loading a historical log leaves live observations running in the background.
+Use **Return to live** to restore the current or most recently observed run.
+
 ### Phase 0 checkpoint progress
 
 `step` counts completed optimizer and scheduler updates since initialization or

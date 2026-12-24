@@ -1,70 +1,213 @@
 import { insertNav } from "./nav.js";
+import { parseCount, parseRate } from "./training_fields.js";
 
-let chartInstance = null;
-let statusPoller = null;
-let liveMode = false;  // true while a job is running — live metrics feed into chart
+const el = id => document.getElementById(id);
+let state = "unknown";
+let stopping = false;
+let attached = false;
+let timer;
+let generation = 0;
+let actionError = "";
 
-// ── Training control ──────────────────────────────────────────────────────────
+function controls(next, message, error = "") {
+    state = next;
+    const ready = next === "idle" || next === "terminal";
+    const active = next === "running" || next === "stopping";
+    el("startBtn").disabled = el("tdConfirmBtn").disabled = !ready;
+    el("startBtn").style.display = active ? "none" : "inline-block";
+    el("stopBtn").disabled = next !== "running";
+    el("stopBtn").style.display = active ? "inline-block" : "none";
+    el("trainingStatusText").textContent = message;
+    el("trainingIndicator").className = "training-indicator" + (error ? " error" : active ? " running" : "");
+    el("trainingError").textContent = error;
+    el("trainingError").style.display = error ? "block" : "none";
+    if (!active) {
+        el("trainingProgressWrap").style.display = "none";
+        el("trainingProgress").value = 0;
+        el("trainingProgressLabel").textContent = "";
+    }
+}
 
-async function fetchStatus() {
-    const res = await fetch("/api/training/status");
-    return res.json();
+async function request(path, options) {
+    const response = await fetch(`/api/training/${path}`, options);
+    if (response.ok) return response.json();
+    const { detail } = await response.json().catch(() => ({}));
+    const reason = Array.isArray(detail)
+        ? detail.map(item => `${item.loc?.join(".") ?? "Request"}: ${item.msg}`).join("; ")
+        : detail;
+    const error = new Error(reason || `HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+}
+
+function beginRun() {
+    attached = true;
+    liveRows = [];
+    showLive();
 }
 
 function applyStatus(status) {
-    const indicator  = document.getElementById("trainingIndicator");
-    const statusText = document.getElementById("trainingStatusText");
-    const startBtn   = document.getElementById("startBtn");
-    const stopBtn    = document.getElementById("stopBtn");
-    const progressWrap  = document.getElementById("trainingProgressWrap");
-    const progressBar   = document.getElementById("trainingProgress");
-    const progressLabel = document.getElementById("trainingProgressLabel");
-    const errorEl    = document.getElementById("trainingError");
-
-    indicator.className = "training-indicator";
-
-    if (status.error) {
-        indicator.classList.add("error");
-        statusText.textContent = `Error: ${status.error}`;
-        errorEl.textContent = status.error;
-        errorEl.style.display = "block";
-    } else {
-        errorEl.style.display = "none";
+    if (typeof status?.running !== "boolean" || (!status.running &&
+        typeof status.completed !== "boolean" && typeof status.message !== "string")) {
+        throw new Error("Invalid job status");
     }
+    if (!status.running && status.completed === undefined) {
+        attached = stopping = false;
+        controls("idle", status.message, actionError);
+        return;
+    }
+    if (!attached) beginRun();
+    observe(status.latest_metrics);
+    if (status.completed) {
+        attached = stopping = false;
+        controls("terminal", status.error ? "Stopped with error" : `Completed — ${status.dataset}`,
+                 status.error || actionError);
+        loadTrainingLogs();
+        return;
+    }
+    if (!status.running && !stopping) {
+        controls("queued", "Waiting for training to start…", actionError);
+        return;
+    }
+    const step = liveRows.at(-1)?.step ?? 0;
+    const target = status.max_steps ?? 0;
+    controls(stopping ? "stopping" : "running", stopping ? "Stopping…" :
+        `Training — ${status.dataset} — step ${step.toLocaleString()} / ${target.toLocaleString()}`, actionError);
+    if (target > 0) {
+        el("trainingProgressWrap").style.display = "block";
+        el("trainingProgress").value = 100 * step / target;
+        const eta = liveRows.at(-1)?.eta;
+        el("trainingProgressLabel").textContent = eta == null ? "" : `ETA ${formatEta(eta)}`;
+    }
+}
 
-    if (status.running) {
-        indicator.classList.add("running");
-        const m = status.latest_metrics;
-        const step = m?.step ?? 0;
-        const maxSteps = status.max_steps ?? 0;
-        statusText.textContent = `Training — ${status.dataset} — step ${step.toLocaleString()} / ${maxSteps.toLocaleString()}`;
-        startBtn.style.display = "none";
-        stopBtn.style.display  = "inline-block";
+// One poll at a time. A pending response from before a start/stop cannot
+// overwrite that action or schedule another polling loop.
+async function poll(epoch) {
+    try {
+        const status = await request("status");
+        if (epoch !== generation) return;
+        applyStatus(status);
+    } catch (error) {
+        if (epoch !== generation) return;
+        controls("unknown", "Status unknown — retrying…", [actionError, error.message].filter(Boolean).join(" · "));
+    }
+    if (state !== "idle" && state !== "terminal") {
+        timer = setTimeout(() => poll(epoch), 2000);
+    }
+}
 
-        if (maxSteps > 0) {
-            progressWrap.style.display = "block";
-            progressBar.value = (step / maxSteps) * 100;
-            const eta = m?.eta;
-            progressLabel.textContent = eta != null ? `ETA ${formatEta(eta)}` : "";
+function showTrainingDialog() {
+    el("trainingDialog").style.display = "block";
+    el("startBtn").style.display = "none";
+    el("fieldError").textContent = "";
+}
+
+function hideTrainingDialog() {
+    el("trainingDialog").style.display = "none";
+    el("startBtn").style.display = "inline-block";
+}
+
+function trainingOptions() {
+    return {
+        dataset_name: el("tdDataset").value.trim() || "scout_dialogue",
+        max_steps: parseCount(el("tdSteps").value, "Stop step"),
+        lr: parseRate(el("tdLr").value, Number(el("tdLr").dataset.minLr)),
+        warmup_steps: parseCount(el("tdWarmup").value, "Warmup steps"),
+        batch_size: parseCount(el("tdBatch").value, "Batch size"),
+        module_config: el("tdModuleConfig").value,
+        reset_optimizer: el("tdResetOptimizer").checked,
+        freeze_modules: el("tdFreezeModule0").checked ? [0] : [],
+        freeze_language_core: el("tdFreezeLC").checked,
+    };
+}
+
+async function startTraining() {
+    if (state !== "idle" && state !== "terminal") return;
+    let body;
+    try {
+        body = JSON.stringify(trainingOptions());
+    } catch (error) {
+        el("fieldError").textContent = error.message;
+        return;
+    }
+    hideTrainingDialog();
+    clearTimeout(timer);
+    const epoch = ++generation;
+    actionError = "";
+    controls("submitting", "Submitting…");
+    try {
+        await request("start", {method: "POST", headers: {"Content-Type": "application/json"}, body});
+        beginRun();
+        controls("queued", "Waiting for training to start…");
+    } catch (error) {
+        actionError = `Start failed: ${error.message}`;
+        if (error.status >= 400 && error.status < 500 && ![408, 409].includes(error.status)) {
+            controls("idle", "Start refused", actionError);
+            return;
         }
+        controls("unknown", "Checking job status…", actionError);
+    }
+    poll(epoch);
+}
 
-        if (m) updateMetricsFromObject(m);
-        if (liveMode) appendLivePoint(m);
+async function stopTraining() {
+    if (state !== "running") return;
+    clearTimeout(timer);
+    const epoch = ++generation;
+    actionError = "";
+    controls("stopping", "Stopping…");
+    try {
+        await request("stop", {method: "POST"});
+        stopping = true;
+    } catch (error) {
+        actionError = `Stop failed: ${error.message}`;
+        controls("unknown", "Checking job status…", actionError);
+    }
+    poll(epoch);
+}
 
-    } else if (status.completed) {
-        statusText.textContent = status.error ? "Stopped with error" : `Completed — ${status.dataset}`;
-        startBtn.style.display = "inline-block";
-        stopBtn.style.display  = "none";
-        progressWrap.style.display = "none";
-        stopPolling();
-        liveMode = false;
-        loadTrainingLogs();  // refresh log list now that a new log exists
+let liveRows = [];
+let liveMode = true;
+let viewRevision = 0;
+let logsRevision = 0;
+let chartInstance = null;
 
-    } else {
-        statusText.textContent = status.message ?? "Idle";
-        startBtn.style.display = "inline-block";
-        stopBtn.style.display  = "none";
-        progressWrap.style.display = "none";
+function displayRows(rows) {
+    const last = rows.at(-1);
+    if (last) updateMetricsFromObject(last);
+    else {
+        for (const id of ["m-step", "m-loss", "m-val", "m-tps"]) el(id).textContent = "—";
+        el("m-eta").textContent = "";
+    }
+    try {
+        renderChart(rows);
+        el("chartError").textContent = "";
+    } catch {
+        chartInstance = null;
+        el("chartError").textContent = "Chart unavailable. Metrics and controls remain active.";
+    }
+}
+
+function showLive() {
+    viewRevision++;
+    liveMode = true;
+    el("returnLive").hidden = true;
+    el("viewLabel").textContent = "Live metrics";
+    el("historyError").textContent = "";
+    renderLogTable([]);
+    displayRows(liveRows);
+}
+
+function observe(sample) {
+    if (!Number.isFinite(sample?.step) || sample.step <= (liveRows.at(-1)?.step ?? -1)) return;
+    liveRows.push(sample);
+    if (!liveMode) return;
+    updateMetricsFromObject(sample);
+    try {
+        appendLivePoint(sample);
+    } catch {
+        displayRows(liveRows);
     }
 }
 
@@ -74,97 +217,12 @@ function formatEta(seconds) {
     return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
 }
 
-function startPolling() {
-    if (statusPoller) return;
-    statusPoller = setInterval(async () => {
-        const status = await fetchStatus();
-        applyStatus(status);
-    }, 2000);
-}
-
-function stopPolling() {
-    if (statusPoller) {
-        clearInterval(statusPoller);
-        statusPoller = null;
-    }
-}
-
-function showTrainingDialog() {
-    document.getElementById("trainingDialog").style.display = "block";
-    document.getElementById("startBtn").style.display = "none";
-}
-
-function hideTrainingDialog() {
-    document.getElementById("trainingDialog").style.display = "none";
-    document.getElementById("startBtn").style.display = "inline-block";
-}
-
-async function startTraining() {
-    const dataset = document.getElementById("tdDataset").value.trim() || "scout_dialogue";
-    const maxSteps = parseInt(document.getElementById("tdSteps").value, 10) || 400;
-    const lr = parseFloat(document.getElementById("tdLr").value) || 5e-5;
-    const warmup = parseInt(document.getElementById("tdWarmup").value, 10) || 50;
-    const batchSize = parseInt(document.getElementById("tdBatch").value, 10) || 8;
-    const moduleConfig = document.getElementById("tdModuleConfig").value;
-    const freezeModule0 = document.getElementById("tdFreezeModule0").checked;
-    const freezeLC = document.getElementById("tdFreezeLC").checked;
-    const resetOptimizer = document.getElementById("tdResetOptimizer").checked;
-
-    const freezeModules = freezeModule0 ? [0] : [];
-
-    hideTrainingDialog();
-    document.getElementById("startBtn").disabled = true;
-
-    try {
-        const res = await fetch("/api/training/start", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                dataset_name: dataset,
-                batch_size: batchSize,
-                max_steps: maxSteps,
-                module_config: moduleConfig,
-                reset_optimizer: resetOptimizer,
-                freeze_modules: freezeModules,
-                freeze_language_core: freezeLC,
-            }),
-        });
-        if (!res.ok) {
-            const body = await res.json().catch(() => ({}));
-            document.getElementById("trainingStatusText").textContent =
-                `Start failed: ${body?.detail ?? res.statusText}`;
-            document.getElementById("startBtn").disabled = false;
-            return;
-        }
-        liveMode = true;
-        resetChart();
-        startPolling();
-    } catch (err) {
-        document.getElementById("trainingStatusText").textContent = `Start failed: ${err.message}`;
-        document.getElementById("startBtn").disabled = false;
-    }
-}
-
-async function stopTraining() {
-    const btn = document.getElementById("stopBtn");
-    btn.disabled = true;
-    await fetch("/api/training/stop", { method: "POST" }).catch(() => {});
-    btn.disabled = false;
-}
-
-// ── Metrics display ───────────────────────────────────────────────────────────
-
 function updateMetricsFromObject(m) {
     document.getElementById("m-step").textContent = m.step?.toLocaleString() ?? "—";
     document.getElementById("m-loss").textContent = m.loss?.toFixed(3) ?? "—";
     document.getElementById("m-val").textContent  = m.val_loss?.toFixed(3) ?? "—";
     document.getElementById("m-tps").textContent  = Math.round(m.tokens_per_sec ?? 0);
     document.getElementById("m-eta").textContent  = m.eta != null ? formatEta(m.eta) : "";
-}
-
-function updateMetrics(rows) {
-    if (!rows.length) return;
-    updateMetricsFromObject(rows[rows.length - 1]);
 }
 
 // ── Chart ─────────────────────────────────────────────────────────────────────
@@ -257,18 +315,31 @@ function _renderLogs() {
 }
 
 async function loadTrainingLogs() {
-    const res = await fetch("/api/training/logs");
-    _allLogs = await res.json();
-    _renderLogs();
+    const revision = ++logsRevision;
+    try {
+        const logs = await request("logs");
+        if (revision !== logsRevision) return;
+        _allLogs = logs;
+        _renderLogs();
+    } catch (error) {
+        if (revision === logsRevision) el("trainingLogsBody").textContent = `Logs unavailable: ${error.message}`;
+    }
 }
 
 async function loadTrainingLog(filename) {
-    const res = await fetch(`/api/training/logs/${filename}`);
-    const log = await res.json();
-    renderLogTable(log.entries);
-    updateMetrics(log.entries);
-    renderChart(log.entries);
-    liveMode = false;
+    const revision = ++viewRevision;
+    el("returnLive").hidden = false;
+    el("historyError").textContent = "";
+    try {
+        const log = await request(`logs/${encodeURIComponent(filename)}`);
+        if (revision !== viewRevision) return;
+        liveMode = false;
+        el("viewLabel").textContent = `History — ${filename}`;
+        renderLogTable(log.entries);
+        displayRows(log.entries);
+    } catch (error) {
+        if (revision === viewRevision) el("historyError").textContent = `Cannot load ${filename}: ${error.message}`;
+    }
 }
 
 function renderLogTable(rows) {
@@ -282,7 +353,7 @@ function renderLogTable(rows) {
             <td>${r.loss?.toFixed(4) ?? "—"}</td>
             <td>${r.avg_loss?.toFixed(4) ?? "—"}</td>
             <td>${r.lr?.toExponential(2) ?? "—"}</td>
-            <td>${r.val_loss ? r.val_loss.toFixed(4) : "—"}</td>
+            <td>${r.val_loss != null ? r.val_loss.toFixed(4) : "—"}</td>
             <td>${Math.round(r.tokens_per_sec ?? 0)}</td>
         `;
         body.appendChild(tr);
@@ -311,13 +382,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         });
     });
 
+    el("returnLive").addEventListener("click", showLive);
     loadTrainingLogs();
-
-    const status = await fetchStatus();
-    applyStatus(status);
-
-    if (status.running) {
-        liveMode = false;  // existing job — don't append live points, just poll status
-        startPolling();
-    }
+    poll(generation);
 });
