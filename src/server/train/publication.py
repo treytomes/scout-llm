@@ -39,6 +39,8 @@ def _load(path):
         raise ValueError(f'Cannot load {path.name}; restore a verified checkpoint') from exc
     if not isinstance(checkpoint, dict):
         raise ValueError(f'Invalid checkpoint: {path.name}')
+    if 'inference_only' in checkpoint or checkpoint.get('schema') == 'scout-export-v1':
+        raise ValueError('Inference exports cannot seed training, reset or phase transitions')
     return checkpoint
 
 

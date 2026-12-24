@@ -41,13 +41,9 @@ def chat(
     """
     Simple inference REPL.
     Example:
-        cli.py chat model_1000
+        cli.py chat model_1000  (or chat export:<generation>)
     """
-    checkpoint_dir = config.CHECKPOINT_PATH.parent
-    checkpoint_path = checkpoint_dir / f"{model}.pt"
-    if not checkpoint_path.exists():
-        raise typer.BadParameter(f"Checkpoint not found: {checkpoint_path}")
-    run_repl(checkpoint_path)
+    run_repl(model)
 
 
 @app.command()
@@ -58,22 +54,14 @@ def probe(
     """
     Send a single prompt to a checkpoint and print the response.
     Example:
-        cli.py probe "Once upon a time" --model latest
+        cli.py probe "Once upon a time" --model latest  (or --model export:<generation>)
     """
     import torch
-    from cli_repl import stream_generate
-    from model.loader import load_model
-    from ai_clients.tokenizer import load_tokenizer
-
-    checkpoint_dir = config.CHECKPOINT_PATH.parent
-    checkpoint_path = checkpoint_dir / f"{model}.pt"
-    if not checkpoint_path.exists():
-        raise typer.BadParameter(f"Checkpoint not found: {checkpoint_path}")
+    from cli_repl import load_selection, stream_generate
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    logger.info("Loading checkpoint: %s", checkpoint_path)
-    model = load_model(checkpoint_path, device)
-    tokenizer = load_tokenizer()
+    logger.info("Loading checkpoint: %s", model)
+    model, tokenizer = load_selection(model, device)
 
     logger.info("Prompt: %s", prompt)
     print()  # blank line before output

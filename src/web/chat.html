@@ -18,9 +18,14 @@
         <label for="checkpointSelect">Checkpoint</label>
         <select id="checkpointSelect"></select>
       </div>
+      <div class="checkpoint-selector">
+        <label for="dreamSource">Dream source</label>
+        <select id="dreamSource"></select>
+      </div>
+      <button id="refreshCheckpoints">Refresh checkpoints</button>
       <div class="module-toggles" id="moduleToggles"></div>
       <div class="memory-meter" id="memoryMeter" style="display:none">
-        <span class="memory-meter-label">Memory</span>
+        <span class="memory-meter-label">Legacy memory</span>
         <span class="memory-meter-count" id="memoryMeterCount"></span>
       </div>
       <details class="generation-settings" id="generationSettings">
@@ -56,6 +61,8 @@
       <button class="find-bar-btn" id="findNext" title="Next (Enter)">↓</button>
       <button class="find-bar-btn find-bar-close" id="findClose" title="Close (Escape)">✕</button>
     </div>
+    <div id="checkpointNotice" role="status"></div>
+    <div id="requestError" role="alert"></div>
     <main class="chat-panel" id="chatPanel">
       <div class="no-conversation" id="noConversation">
         Select or start a conversation.
@@ -75,9 +82,12 @@
     <div class="dream-modal-progress-track">
       <div class="dream-modal-progress-fill" id="dreamModalProgressFill"></div>
     </div>
+    <div id="dreamSourceInfo"></div>
     <div class="dream-modal-log" id="dreamModalLog"></div>
+    <div id="dreamOutcome" role="status"></div>
     <div class="dream-modal-footer">
       <span class="dream-modal-elapsed" id="dreamModalElapsed"></span>
+      <button hidden id="dreamClose">Close</button>
     </div>
   </div>
 </div>

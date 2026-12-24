@@ -1,10 +1,58 @@
-# Scout export v1 — standalone codec (#28)
+# Scout export v1 — isolated developmental generations
 
-This interface is for local inference artifacts, **not resumable checkpoints**.
-It does not select, publish or promote an export. Until #27 integrates the
-writers, do not run the legacy freeze or dream writers on protected artifacts.
-Keep known-good training files and legacy adapters separate. No automatic
-conversion can recover projections already lost on a permissive reload.
+## Choosing a branch
+
+Training remains in `data/checkpoints`. A dream or freeze starts from a verified
+active two-module Phase 1 `latest.pt` unless you explicitly choose a completed
+export. Neither a newly created export nor the chat model determines the next
+dream source. Use **Refresh checkpoints** after a change. If the previous choice
+is missing, select a replacement explicitly. Inference and dream source controls
+are independent. The legacy memory meter does not describe export adapters.
+
+- A direct dream updates only Module 1. To accumulate experience choose the
+  previous direct generation as the next dream source.
+- `python scripts/freeze_module1.py` freezes Module 1 in a new generation.
+  Pass `--source export:<generation>` to freeze a direct export. Re-freezing
+  is refused. No optimizer state travels into an export.
+- Choose a frozen or LoRA source to learn an adapter. Below the merge threshold,
+  the result is a **pending contribution ID**, not a new inference model. Choose
+  that same parent again to accumulate more contributions. The next published
+  child is a separate generation; select it explicitly to continue from it.
+- For inference, choose the export in **Checkpoint**, or use
+  `python src/server/cli.py chat export:<generation>` or
+  `python src/server/cli.py probe "Hello" --model export:<generation>`.
+  Replace the placeholder with the reported 32-character ID. CLI defaults and
+  ordinary legacy inference still use training checkpoints. Invalid export
+  selections never fall back to those checkpoints.
+
+The existing dream POST accepts an optional JSON object with `source` set to
+`latest.pt` or `export:<generation>`. Status reports `source`, `outcome`
+(`pending` or `published`), `contribution_id` or `generation`, and `error`.
+Check the error even when a committed ID is present.
+
+## Publication and recovery
+
+Configure `EXPORT_DIR` (default `data/exports`) separately from training and
+legacy adapters. Both writer locks are held in training-then-export order for
+the operation. A 409 indicates a conflict: wait and refresh. For invalid sources
+(422), select a valid source. For startup or infrastructure errors (500), check
+storage, permissions and conversation state before retrying. Do not move the
+roots or remove training publication markers. Atomic no-replace rename requires
+supported local Linux storage. Each generation stores a full model, so budget
+space for existing copies and a private stage. Hidden stages are never selectable.
+Strict listing and selection can read substantial data to validate artifacts.
+
+Pending records under `.pending/<parent-id>/` are bound to the exact parent
+manifest. Committed child manifests record consumed IDs; removing a generation
+can destroy that evidence. Preserve the entire root, including hidden records.
+If integrity or consumption checks fail, stop and restore a known-good set.
+Do not edit manifests or delete records to force a merge. No automatic cleanup
+or conversion of legacy adapters occurs.
+
+A failure **after** publication may leave the conversation unfinished. Preserve
+the reported generation or contribution ID, inspect the artifacts and reconcile
+manually. Do not automatically retry or assume no learning occurred. Durable
+recovery from process loss and conversation revision tracking are separate (#29).
 
 ## Files and identity
 
@@ -29,7 +77,7 @@ compute predictions. The training origin stores the original `latest_sha256`,
 A LoRA generation requires an export parent. Reading a child does not look up
 ancestors or a global adapter. Digests check integrity, not authenticity.
 
-## Internal handoff to #27
+## Internal codec interface
 
 1. Supply a verified supported model, tokenizer and parent metadata. For a
    frozen source call `model.export_lora.begin(model, rank=..., alpha=...)`.
