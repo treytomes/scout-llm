@@ -65,6 +65,16 @@ Offline dataset card checks (Node built-ins only): `node --test tests/dataset-ca
 
 `scripts/generate_scout_dialogue.py` and `generate_friction_dialogue.py` use a teacher prompt describing the intended voice, situation seeds, and [local Ollama calls](../README.md#local-ollama-workflows). A teacher system prompt shapes **training data**; that is different from imposing a persona system prompt on Scout at inference. Random seed 42 controls local selection, not guaranteed reproducibility of remote generation.
 
+#### Resuming original calm and friction generators
+
+Run only one writer at a time. Do not run preparation, cleanup, or another generator against the same inputs or shared registry during generation. `--dry-run` still calls the teacher but does not read or write the output dataset or registry.
+
+Before generation, verify that the destination is the original **raw-only** corpus. A missing raw directory can start fresh. Supported existing inputs are a single Hugging Face Dataset or a train-only DatasetDict with exactly one string column, `text`. Existing text, order and repeated rows are preserved. A complete run can register the existing data without generating more. Resume counts rows; it does not prove which seeds succeeded.
+
+On a read error, stop and preserve the original. Inspect permissions, registry JSON, unexpected splits, columns, links or files and independent backups. Never erase a failed input, remove a manifest or replace the registry with `{}` to force a resume. Normalized, tokenized, managed and sealed datasets cannot be appended to here. Keep them intact and use a separately verified original raw-only workspace. Existing registrations must use `ScoutDialogueNormalizer` without an external source.
+
+Each checkpoint is staged, reopened and checked for exact ordered text before switching the raw directory atomically on supported Linux filesystems. Allow space for a second copy. Registration is a separate atomic write, **not** a combined transaction. If a checkpoint succeeded but registration failed, verify the saved rows and repair the registry from trusted evidence, then rerun with the same target count and original settings. Already completed rows are skipped. No automatic recovery from external edits or power loss is promised.
+
 ### SODA
 
 `soda_normalizer.py` requires at least four turns, 5–120 words per turn, no bracket/markup garbage pattern, and longest/shortest turn ratio ≤4. It alternates `[Trey]` and `[Scout]`, replaces character names from speaker metadata and detected vocatives, and adds `</s>`.

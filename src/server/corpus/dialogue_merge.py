@@ -1,9 +1,8 @@
 """Publish complete, traceable dialogue versions without touching either source."""
-from hashlib import file_digest, sha256
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import stat
 from tempfile import TemporaryDirectory
 
 import datasets as hf
@@ -12,6 +11,7 @@ import config
 from .bounded import fresh_stage, write_splits
 from .dataset_repository import DatasetRepository
 from .dialogue_inventory import Inventory
+from .local_files import tree_digest
 from .normalizers.scout_dialogue_normalizer import ScoutDialogueNormalizer
 
 
@@ -25,28 +25,6 @@ FEATURES = {
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-
-
-def tree_digest(root: Path) -> str:
-    """Physical seal for one publication, separate from logical version identity."""
-    digest = sha256()
-
-    def visit(path):
-        info = path.lstat()
-        name = os.fsencode(path.relative_to(root))
-        digest.update(len(name).to_bytes(8, 'big') + name)
-        if stat.S_ISDIR(info.st_mode):
-            digest.update(b'D')
-            for child in sorted(path.iterdir()):
-                visit(child)
-        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path != root:
-            with path.open('rb') as stream:
-                digest.update(b'F' + file_digest(stream, 'sha256').digest())
-        else:
-            raise ValueError(f'Invalid directory, link or special file: {path}')
-
-    visit(root)
-    return digest.hexdigest()
 
 
 def local_tokenizer():
