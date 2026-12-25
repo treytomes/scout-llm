@@ -9,3 +9,5 @@ transformers
 typer
 uvicorn[standard]
 requests
+
+scikit-learn>=1.5,<2

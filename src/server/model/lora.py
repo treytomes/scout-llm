@@ -247,13 +247,33 @@ def load_lora_state_dict(module, state: dict, rank: int, alpha: float):
 # Base LoRA — persistent relational memory layer
 # ─────────────────────────────────────────────────────────────
 
-def load_base_lora(module, base_lora_path: Path, rank: int, alpha: float):
+def load_base_lora(module, base_lora_path, rank: int, alpha: float, *, strict=False):
     """
     Attach the persistent base LoRA to a module, loading saved weights.
     Called at model load time if base_lora.pt exists.
     """
-    saved = torch.load(base_lora_path, map_location="cpu", weights_only=False)
-    load_lora_state_dict(module, saved["state"], rank=rank, alpha=alpha)
+    saved = torch.load(base_lora_path, map_location="cpu", weights_only=strict)
+    if strict:
+        from .export_schema import require, validate_scale
+        from .export_lora import validate_state
+
+        require(isinstance(saved, dict), 'Invalid base adapter')
+        validate_scale(saved.get('rank'), saved.get('alpha'))
+        require(saved['rank'] == rank and saved['alpha'] == alpha, 'Incompatible base adapter')
+        state = saved.get('state')
+        require(isinstance(state, dict) and all(isinstance(t, torch.Tensor) and t.is_floating_point()
+                                                for t in state.values()), 'Invalid adapter state')
+        # Reuse the exact projection inventory and finite float32 checks on
+        # the destination dtype, including overflow from wider source types.
+        state = {k: v.float() for k, v in state.items()}
+        validate_state(module, state, rank)
+    else:
+        state = saved["state"]
+    load_lora_state_dict(module, state, rank=rank, alpha=alpha)
+    if strict:
+        actual = lora_state_dict(module)
+        require(actual.keys() == state.keys() and all(torch.equal(actual[k], state[k]) for k in state),
+                'Incomplete base adapter load')
 
     # Base LoRA weights should not be trainable — they are only updated
     # explicitly via EMA at merge time, never via backprop.
