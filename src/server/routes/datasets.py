@@ -7,7 +7,8 @@ from .models.training_plan_request import TrainingPlanRequest
 from ai_clients.tokenizer import load_tokenizer
 from corpus.dataset_repository import DatasetRepository
 from corpus.models import packed_chunk_dataset
-from workers.dataset_download_job_manager import DatasetDownloadJobManager
+from workers.dataset_download_job_manager import DatasetDownloadJobManager, LaunchError
+from corpus.preparation import Busy
 
 
 api_router = APIRouter(prefix="/api/datasets")
@@ -26,62 +27,50 @@ def list_datasets():
     return repo.list_datasets()
 
 
+def _operation(action, *args):
+    try:
+        return action(*args)
+    except LaunchError as exc:
+        raise HTTPException(500, detail={'error': str(exc), 'job_id': exc.job_id}) from exc
+    except KeyError as exc:
+        raise HTTPException(404, detail='Unknown dataset') from exc
+    except (Busy, FileExistsError, FileNotFoundError) as exc:
+        raise HTTPException(409, detail='Dataset busy, protected or missing prerequisites. Refresh status.') from exc
+    except ValueError as exc:
+        raise HTTPException(400, detail='Invalid dataset name or source configuration') from exc
+    except Exception as exc:
+        raise HTTPException(500, detail='Dataset operation failed. Check storage and retry.') from exc
+
+
 @api_router.get("/{name}/status")
 def dataset_status(name: str):
-    return job_manager.job_status(name)
+    return _operation(job_manager.job_status, name)
 
 
 @api_router.post("/{name}/download")
 def start_download(name: str):
-    try:
-        job_manager.start_download(name)
-    except KeyError:
-        raise HTTPException(status_code=404, detail=f"Unknown dataset: {name!r}")
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    return {"status": "started"}
+    return _operation(job_manager.start, name, 'download')
 
 
 @api_router.get("/{name}/progress")
 def dataset_progress(name: str):
-    return job_manager.job_status(name)
+    return dataset_status(name)
 
 
 @api_router.delete("/{name}")
 def delete_dataset(name: str):
-    try:
-        job_manager.delete(name)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    _operation(job_manager.delete, name)
     return {"status": "ok"}
 
 
 @api_router.post("/{name}/tokenize")
 def tokenize_dataset(name: str):
-    import threading
-
-    def _run():
-        try:
-            repo.get_dataset(name).tokenize()
-        except Exception as e:
-            print(f"Tokenization error for {name!r}: {e}")
-
-    threading.Thread(target=_run, daemon=True).start()
-    return {"status": "started"}
+    return _operation(job_manager.start, name, 'tokenize')
 
 
 @api_router.post("/{name}/normalize")
 def normalize_dataset(name: str):
-    import threading
-
-    def _run():
-        try:
-            repo.normalize_dataset(name)
-        except Exception as e:
-            print(f"Normalization error for {name!r}: {e}")
-
-    threading.Thread(target=_run, daemon=True).start()
-    return {"status": "started"}
+    return _operation(job_manager.start, name, 'normalize')
 
 
 @api_router.get("/{name}/preview")
@@ -96,8 +85,10 @@ def preview_dataset(
         model = repo.get_dataset(name)
         if not model.exists():
             raise HTTPException(status_code=404, detail="Dataset not downloaded.")
-        total_rows = model.get_total_rows(is_raw, split_name)
-        rows = model.get_rows(is_raw, split_name, limit, page)
+        selected = model.get_raw(split_name) if is_raw else model.get_normalized(split_name)
+        total_rows = len(selected)
+        start = (page - 1) * limit
+        rows = [dict(selected[i]) for i in range(start, min(total_rows, start + limit))]
         return DatasetPreview(
             name=name,
             split_name=split_name,

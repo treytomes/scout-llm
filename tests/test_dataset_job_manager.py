@@ -4,6 +4,19 @@ from unittest.mock import patch, MagicMock
 from corpus.models.dataset_info import DatasetInfo
 
 
+@pytest.fixture(autouse=True)
+def isolated_registry(tmp_path, monkeypatch):
+    import config
+    from corpus.dataset_repository import DatasetRepository
+    from corpus.models.dataset import Dataset
+    registry = tmp_path / 'datasets.json'
+    registry.write_text('{"SODA":{"normalizer":"SodaNormalizer","hf_path":"fixture/soda"}}')
+    monkeypatch.setattr(config, 'DATASETS_PATH', tmp_path)
+    monkeypatch.setattr(Dataset, '_root', tmp_path)
+    monkeypatch.setattr(DatasetRepository, '_DATASETS_PATH', tmp_path)
+    monkeypatch.setattr(DatasetRepository, '_dataset_file', registry)
+
+
 def _make_manager():
     from workers.dataset_download_job_manager import DatasetDownloadJobManager
     mgr = DatasetDownloadJobManager()

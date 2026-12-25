@@ -1,14 +1,17 @@
-from __future__ import annotations
-from pydantic import BaseModel, computed_field
-from typing import TYPE_CHECKING
+from pydantic import BaseModel
 
-if TYPE_CHECKING:
-    from ..dataset_download_job import DatasetDownloadJob
+
+def public_status(name, readiness, record, live):
+    raw, normalized, tokenized = readiness
+    download = record['operation'] == 'download'
+    matching = download and live is not None and live[0] == record['job_id']
+    return dict(name=name, downloaded=raw, normalized=normalized, tokenized=tokenized,
+                downloading=download and record['state'] in ('starting', 'running'),
+                complete=record['state'] == 'complete', downloaded_bytes=live[1] if matching else 0,
+                total_bytes=live[2] if matching else 0, **record)
 
 
 class DatasetJobStatus(BaseModel):
-    model_config = {"arbitrary_types_allowed": True}
-
     name: str
     downloaded: bool
     normalized: bool
@@ -18,24 +21,6 @@ class DatasetJobStatus(BaseModel):
     total_bytes: int
     complete: bool
     error: str | None
-
-    @classmethod
-    def from_job(
-        cls,
-        name: str,
-        downloaded: bool,
-        normalized: bool,
-        tokenized: bool,
-        job: "DatasetDownloadJob | None",
-    ) -> "DatasetJobStatus":
-        return cls(
-            name=name,
-            downloaded=downloaded,
-            normalized=normalized,
-            tokenized=tokenized,
-            downloading=job.running if job else False,
-            downloaded_bytes=job.downloaded_bytes if job else 0,
-            total_bytes=job.total_bytes if job else 0,
-            complete=job.complete if job else False,
-            error=job.error if job else None,
-        )
+    job_id: str | None
+    operation: str | None
+    state: str

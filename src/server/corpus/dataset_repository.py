@@ -30,6 +30,7 @@ class DatasetRepository:
         return result
 
     def load_dataset_info(self, name: str) -> DatasetInfo:
+        Dataset.validate_name(name)
         for info in self.load_datasets():
             if info.name == name:
                 return info
