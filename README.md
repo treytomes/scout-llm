@@ -32,11 +32,13 @@ can still score, filter and update the score cache without a checkpoint.
 
 Use a **single web control process** on Linux with a local filesystem supporting
 advisory directory locks. Web training, `cli.py train`, direct `run_training`,
-non-dry calibration and Phase 1 preparation/activation participate. A directory
+non-dry calibration, Phase 1 preparation/activation, dreams and Module 1 freezing
+participate. A directory
 and its symlink aliases share one reservation. Distinct directories can run
 independently, with exclusive CSV creation even in a shared log folder. This
-does not isolate GPU memory or dataset preparation. **Do not run dream or export
-writers concurrently**: those paths and external tools do not participate yet.
+does not isolate GPU memory or dataset preparation. Dream and freeze operations
+reserve the training directory first, then `data/exports`. External tools that
+ignore these locks are not covered.
 Do not move or replace the directory while a writer owns it.
 
 A successful web start means queued, not trained. Status and Stop belong to
@@ -59,6 +61,15 @@ Direct Python callers acquire on first iteration and hold ownership across
 metric yields. Use `with contextlib.closing(run_training(...)) as stream:` if
 leaving early. Closing releases ownership but does not promise a final save;
 for cooperative shutdown set the stop flag and exhaust the stream.
+
+### Developmental exports
+
+Dreams and `python scripts/freeze_module1.py` create independent, inference-only
+[export generations](docs/Export_Bundles.md) rather than updating training files.
+The default source is verified active Phase 1 `latest.pt`. To continue a branch,
+explicitly select `export:<generation>` as **Dream source**, independently of the
+chat **Checkpoint** control. Freezing does not switch models. Select the frozen
+export to start LoRA dreams. Never copy an export over training `latest.pt`.
 
 ### Dashboard schedule and metrics
 

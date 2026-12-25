@@ -5,11 +5,14 @@ insertNav();
 let activeConversationId = null;
 let activeConversationStatus = "active";
 let isStreaming = false;
-let activeCheckpoint = "latest.pt";
+const checkpointSelect = document.getElementById("checkpointSelect");
+const dreamSource = document.getElementById("dreamSource");
+const requestError = document.getElementById("requestError");
+const dreamClose = document.getElementById("dreamClose");
 let generationDefaults = null;
 let generationParams = {};
 let userName = "Trey";
-let dreamPollInterval = null;
+let dreamPollTimer = null;
 
 // ── API ──────────────────────────────────────────────────────────────────────
 
@@ -34,8 +37,15 @@ async function apiDeleteConversation(id) {
     return res.ok;
 }
 
+async function checkResponse(res) {
+    if (res.ok) return;
+    const data = await res.json().catch(() => null);
+    throw new Error(`HTTP ${res.status}: ${data?.detail || res.statusText}`);
+}
+
 async function apiListCheckpoints() {
     const res = await fetch("/api/chat/checkpoints");
+    await checkResponse(res);
     return res.json();
 }
 
@@ -70,16 +80,18 @@ async function apiSetStatus(conversationId, status) {
     return res.ok;
 }
 
-async function apiStartDream(conversationId) {
+async function apiStartDream(conversationId, source) {
     const res = await fetch(`/api/chat/conversations/${conversationId}/dream`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source }),
     });
-    return res.ok;
+    await checkResponse(res);
 }
 
 async function apiDreamStatus(conversationId) {
     const res = await fetch(`/api/chat/conversations/${conversationId}/dream`);
-    if (!res.ok) return null;
+    await checkResponse(res);
     return res.json();
 }
 
@@ -254,12 +266,25 @@ function renderChatPanel(status = "active") {
     const dreamBtn = document.getElementById("dreamBtn");
     if (dreamBtn) {
         dreamBtn.addEventListener("click", async () => {
-            if (!confirm("Commit this conversation to Scout's memory?\n\nThis will run a short training session and then permanently lock the conversation. This cannot be undone.")) return;
-            const ok = await apiStartDream(activeConversationId);
-            if (ok) {
+            const source = dreamSource.value;
+            const id = activeConversationId;
+            if (!source) {
+                requestError.textContent = "Select a dream source first.";
+                return;
+            }
+            if (!confirm(`Dream from ${source}?\n\nSuccess permanently locks this conversation. Chat will not switch models.`)) return;
+            requestError.textContent = "";
+            dreamBtn.disabled = true;
+            try {
+                await apiStartDream(id, source);
+                if (id !== activeConversationId) return;
                 activeConversationStatus = "training";
-                await loadConversation(activeConversationId);
-                startDreamPoll(activeConversationId);
+                renderChatPanel("training");
+                startDreamPoll(id, source);
+            } catch (err) {
+                requestError.textContent = `Dream request failed: ${err.message}`;
+                dreamBtn.disabled = false;
+                await refreshCheckpoints();
             }
         });
     }
@@ -284,7 +309,11 @@ function renderChatPanel(status = "active") {
     sendBtn.addEventListener("click", sendMessage);
 }
 
-function openDreamModal() {
+function openDreamModal(source) {
+    dreamClose.hidden = true;
+    document.getElementById("dreamSourceInfo").textContent = `Source: ${source || "checking…"}`;
+    document.getElementById("dreamOutcome").textContent = "";
+    document.getElementById("dreamModalPhase").classList.remove("done");
     document.getElementById("dreamModalBackdrop").style.display = "flex";
     document.getElementById("dreamModalLog").innerHTML = "";
     document.getElementById("dreamModalProgressFill").style.width = "0%";
@@ -292,9 +321,12 @@ function openDreamModal() {
     document.getElementById("dreamModalElapsed").textContent = "";
 }
 
-function closeDreamModal() {
+dreamClose.addEventListener("click", async () => {
     document.getElementById("dreamModalBackdrop").style.display = "none";
-}
+    await refreshCheckpoints();
+    // A failed finalization may leave status at training. Don't reopen the same result.
+    await loadConversation(activeConversationId, false);
+});
 
 function dreamLog(text) {
     const log = document.getElementById("dreamModalLog");
@@ -305,15 +337,31 @@ function dreamLog(text) {
     log.scrollTop = log.scrollHeight;
 }
 
-function startDreamPoll(conversationId) {
+function startDreamPoll(conversationId, source) {
     stopDreamPoll();
-    openDreamModal();
+    openDreamModal(source);
     let lastPhase = null;
 
-    dreamPollInterval = setInterval(async () => {
-        if (conversationId !== activeConversationId) { stopDreamPoll(); return; }
-        const s = await apiDreamStatus(conversationId);
-        if (!s) return;
+    const poll = async () => {
+        let s;
+        try {
+            s = await apiDreamStatus(conversationId);
+            if (s.phase === "none" && !s.error && !s.outcome) throw new Error("No dream status available");
+        } catch (err) {
+            if (conversationId !== activeConversationId) return;
+            document.getElementById("dreamModalPhase").textContent = "Status unknown";
+            dreamLog(`Error: ${err.message}. Reopen the conversation to check again.`);
+            dreamClose.hidden = false;
+            return;
+        }
+        if (conversationId !== activeConversationId) return;
+        document.getElementById("dreamSourceInfo").textContent = `Source: ${s.source || source}`;
+        const result = [];
+        if (s.outcome === "pending") result.push("Pending — no new model.");
+        if (s.outcome === "published") result.push("Published — select explicitly to use.");
+        if (s.generation) result.push(`Generation: ${s.generation}`);
+        if (s.contribution_id) result.push(`Contribution: ${s.contribution_id}`);
+        document.getElementById("dreamOutcome").textContent = result.join(" ");
 
         // Update progress bar
         const fill = document.getElementById("dreamModalProgressFill");
@@ -333,8 +381,6 @@ function startDreamPoll(conversationId) {
                 dreamLog(`DPO pass — ${s.dpo_steps} steps`);
             } else if (s.phase === "locking") {
                 dreamLog("Saving…");
-            } else if (s.phase === "done") {
-                dreamLog("Complete. Conversation locked.");
             }
         }
 
@@ -345,27 +391,24 @@ function startDreamPoll(conversationId) {
             elapsedEl.textContent = secs < 60 ? `${secs}s` : `${Math.floor(secs/60)}m ${secs%60}s`;
         }
 
-        if (s.error) {
-            dreamLog(`Error: ${s.error}`);
-        }
-
-        if (s.completed) {
-            stopDreamPoll();
-            if (phaseEl) phaseEl.classList.add("done");
-            if (!s.error) {
-                setTimeout(async () => {
-                    closeDreamModal();
-                    await loadConversation(conversationId);
-                    refreshSidebar();
-                    initMemoryMeter();
-                }, 1500);
+        if (s.completed || s.error) {
+            if (s.error) {
+                phaseEl.textContent = "Error";
+                dreamLog(`Error: ${s.error}`);
+            } else {
+                phaseEl.classList.add("done");
+                dreamLog("Complete. Conversation locked.");
             }
+            dreamClose.hidden = false;
+            return;
         }
-    }, 2000);
+        dreamPollTimer = setTimeout(poll, 2000);
+    };
+    poll();
 }
 
 function stopDreamPoll() {
-    if (dreamPollInterval) { clearInterval(dreamPollInterval); dreamPollInterval = null; }
+    if (dreamPollTimer) { clearTimeout(dreamPollTimer); dreamPollTimer = null; }
 }
 
 function openUsernameEditor() {
@@ -632,7 +675,7 @@ function renderMessages(messages, status = "active") {
     updateTokenBar(messages);
 }
 
-async function loadConversation(id) {
+async function loadConversation(id, resumeDream = true) {
     activeConversationId = id;
     stopDreamPoll();
     findClose();
@@ -647,7 +690,7 @@ async function loadConversation(id) {
     refreshSidebar();
 
     // Resume dream poll if training was in progress when we navigated away
-    if (activeConversationStatus === "training") {
+    if (resumeDream && activeConversationStatus === "training") {
         startDreamPoll(id);
     }
 
@@ -660,6 +703,11 @@ async function sendMessage() {
     if (isStreaming || !activeConversationId) return;
     if (!canSend(activeConversationStatus)) return;
 
+    if (!checkpointSelect.value) {
+        requestError.textContent = "Select a checkpoint first.";
+        return;
+    }
+    requestError.textContent = "";
     const input = document.getElementById("msgInput");
     const text = input.value.trim();
     if (!text) return;
@@ -684,18 +732,14 @@ async function sendMessage() {
             body: JSON.stringify({
                 conversation_id: activeConversationId,
                 message: text,
-                checkpoint: activeCheckpoint,
+                checkpoint: checkpointSelect.value,
                 active_modules: activeModules,
                 generation: generationParams,
                 user_name: userName,
             }),
         });
 
-        if (!res.ok) {
-            bubble.classList.remove("streaming");
-            bubble.textContent = "Error: could not reach Scout.";
-            return;
-        }
+        await checkResponse(res);
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -713,6 +757,7 @@ async function sendMessage() {
                 if (!line.startsWith("data: ")) continue;
                 const payload = JSON.parse(line.slice(6));
 
+                if (payload.error) throw new Error(payload.error);
                 if (payload.done) {
                     bubble.classList.remove("streaming");
                     break;
@@ -733,8 +778,8 @@ async function sendMessage() {
 
     } catch (err) {
         bubble.classList.remove("streaming");
-        bubble.textContent = "Error: connection failed.";
-        console.error(err);
+        requestError.textContent = `Chat request failed: ${err.message}`;
+        await refreshCheckpoints();
     } finally {
         isStreaming = false;
         input.disabled = false;
@@ -795,13 +840,12 @@ async function initGenerationSettings() {
 // ── Module toggles ──────────────────────────────────────────────────────────
 
 let activeModules = null;
-let _checkpointModuleMap = {};
 
 function updateModuleToggles(numModules) {
     const container = document.getElementById("moduleToggles");
     container.innerHTML = "";
 
-    if (numModules <= 1) return;
+    if (numModules <= 1) return syncActiveModules();
 
     const labelEl = document.createElement("span");
     labelEl.className = "module-toggles-label";
@@ -845,28 +889,46 @@ function syncActiveModules() {
 
 // ── Checkpoint selector ──────────────────────────────────────────────────────
 
-async function initCheckpointSelector() {
-    const select = document.getElementById("checkpointSelect");
-    const checkpoints = await apiListCheckpoints();
-
-    select.innerHTML = "";
-    for (const ckpt of checkpoints) {
-        const opt = document.createElement("option");
-        opt.value = ckpt.filename;
-        opt.textContent = ckpt.label;
-        if (ckpt.filename === "latest.pt") opt.selected = true;
-        _checkpointModuleMap[ckpt.filename] = ckpt.num_modules || 1;
-        select.appendChild(opt);
-    }
-
-    activeCheckpoint = select.value;
-    updateModuleToggles(_checkpointModuleMap[activeCheckpoint] || 1);
-
-    select.addEventListener("change", () => {
-        activeCheckpoint = select.value;
-        updateModuleToggles(_checkpointModuleMap[activeCheckpoint] || 1);
-    });
+function selectedModuleCount() {
+    return Number(checkpointSelect.selectedOptions[0]?.dataset.modules || 1);
 }
+
+function populateSelector(select, choices, previous, placeholder) {
+    select.replaceChildren(new Option(placeholder, ""));
+    for (const ckpt of choices) {
+        const option = new Option(ckpt.label, ckpt.filename);
+        option.dataset.modules = ckpt.num_modules || 1;
+        select.add(option);
+    }
+    select.value = choices.some(c => c.filename === previous) ? previous : "";
+}
+
+async function refreshCheckpoints(initial = false) {
+    const refresh = document.getElementById("refreshCheckpoints");
+    const notice = document.getElementById("checkpointNotice");
+    refresh.disabled = true;
+    try {
+        const choices = await apiListCheckpoints();
+        const sources = choices.filter(c => c.filename === "latest.pt" || /^export:[0-9a-f]{32}$/.test(c.filename));
+        const chat = initial ? "latest.pt" : checkpointSelect.value;
+        const source = initial ? "latest.pt" : dreamSource.value;
+        const modules = selectedModuleCount();
+        populateSelector(checkpointSelect, choices, chat, "Select a checkpoint…");
+        populateSelector(dreamSource, sources, source, "Select a dream source…");
+        if (initial || chat !== checkpointSelect.value || modules !== selectedModuleCount()) {
+            updateModuleToggles(selectedModuleCount());
+        }
+        notice.textContent = chat !== checkpointSelect.value || source !== dreamSource.value
+            ? "Checkpoint or dream source unavailable. Select a replacement explicitly." : "";
+    } catch (err) {
+        notice.textContent = `Cannot list checkpoints: ${err.message}`;
+    } finally {
+        refresh.disabled = false;
+    }
+}
+
+checkpointSelect.addEventListener("change", () => updateModuleToggles(selectedModuleCount()));
+document.getElementById("refreshCheckpoints").addEventListener("click", () => refreshCheckpoints());
 
 // ── Find in conversation ──────────────────────────────────────────────────────
 
@@ -1060,7 +1122,7 @@ document.getElementById("newConvBtn").addEventListener("click", async () => {
 });
 
 initFindBar();
-await Promise.all([initCheckpointSelector(), initGenerationSettings(), initMemoryMeter()]);
+await Promise.all([refreshCheckpoints(true), initGenerationSettings(), initMemoryMeter()]);
 
 const params = new URLSearchParams(window.location.search);
 const deepLinkId = params.get("conversation");

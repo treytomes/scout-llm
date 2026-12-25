@@ -1,10 +1,12 @@
 import json
 import logging
+from pydantic import BaseModel
 import torch
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 
 import config
+from model import selection
 
 logger = logging.getLogger(config.LOGGER_NAME)
 from chat.conversation_store import (
@@ -29,12 +31,9 @@ _dream_jobs: dict = {}
 api_router = APIRouter(prefix="/api/chat")
 view_router = APIRouter(prefix="/chat")
 
-# Model cache — keyed by checkpoint filename so swapping is lazy
+# Model cache — legacy filename or verified (generation, manifest digest)
 _model_cache: dict = {}
 _tokenizer = None
-
-# Module-count cache — avoids repeated torch.load on every page load
-_module_count_cache: dict = {}
 
 
 def _parse_step_from_filename(filename: str) -> tuple[int, int]:
@@ -60,26 +59,18 @@ def _read_metadata() -> dict:
         return {}
 
 
-def _count_modules_in_checkpoint(filename: str) -> int:
-    """Return module count for a checkpoint, using in-memory cache to avoid repeated loads."""
-    global _module_count_cache
-    if filename in _module_count_cache:
-        return _module_count_cache[filename]
-
-    from model.loader import count_modules_in_state
-    import torch as _torch
-
-    path = config.CHECKPOINT_DIR / filename
-    raw = _torch.load(path, map_location="cpu", weights_only=False)
-    state = raw.get("model", raw)
-    state = {k.replace("_orig_mod.", ""): v for k, v in state.items()}
-    count = count_modules_in_state(state) or 1
-    _module_count_cache[filename] = count
-    return count
+def _listed_legacy(filename):
+    try:
+        return selection.legacy_header(filename)[1]
+    except ValueError as exc:
+        logger.warning("Ignoring unavailable checkpoint: %s", exc)
+        return None
 
 
 def _list_checkpoints():
-    """Return checkpoint metadata sorted by step descending — no torch.load."""
+    """Legacy order first, followed by validated, explicitly selectable exports."""
+    from model.loader import count_modules_in_state
+
     ckpt_dir = config.CHECKPOINT_DIR
     meta = _read_metadata()
     checkpoints = []
@@ -87,6 +78,9 @@ def _list_checkpoints():
     for name in ("latest.pt", "phase1_start.pt", "scout_v0_step40k.pt", "scout_phase1_start.pt", "scout_phase1_end.pt"):
         path = ckpt_dir / name
         if not path.exists():
+            continue
+        state = _listed_legacy(name)
+        if state is None:
             continue
         info = meta.get(name, {})
         step = info.get("step")
@@ -97,25 +91,28 @@ def _list_checkpoints():
             step = 5400
         elif step is None and name == "scout_phase1_end.pt":
             step = 4664
-        num_modules = info.get("num_modules") or _count_modules_in_checkpoint(name)
+        num_modules = info.get("num_modules") or count_modules_in_state(
+            {k.replace("_orig_mod.", ""): v for k, v in state.items()})
         label = _checkpoint_label(name, step, phase)
         checkpoints.append({"filename": name, "step": step, "phase": phase,
                              "num_modules": num_modules, "label": label})
 
     numbered = []
     for path in ckpt_dir.glob("model_*.pt"):
+        if _listed_legacy(path.name) is None:
+            continue
         step, phase_from_name = _parse_step_from_filename(path.name)
         info = meta.get(path.name, {})
         phase = info.get("phase", phase_from_name)
-        # Infer module count from phase in filename — avoids torch.load on every file.
         # Phase 0 files have 1 module; phase 1+ files have phase+1 modules.
-        num_modules = info.get("num_modules") or (phase_from_name + 1) or _count_modules_in_checkpoint(path.name)
+        num_modules = info.get("num_modules") or (phase_from_name + 1)
         label = f"step {step:,}" + (f" · phase {phase}" if phase else "")
         numbered.append({"filename": path.name, "step": step, "phase": phase,
                          "num_modules": num_modules, "label": label})
 
     numbered.sort(key=lambda c: (c["phase"], c["step"]), reverse=True)
     checkpoints.extend(numbered)
+    checkpoints.extend(selection.list_exports())
 
     return checkpoints
 
@@ -136,23 +133,11 @@ def _checkpoint_label(filename: str, step: int | None, phase: int) -> str:
 
 
 def _get_model_and_tokenizer(checkpoint_filename: str = "latest.pt"):
-    global _model_cache, _tokenizer
-
-    ckpt_path = config.CHECKPOINT_DIR / checkpoint_filename
-    if not ckpt_path.exists():
-        raise RuntimeError(f"Checkpoint not found: {checkpoint_filename}")
-
-    if checkpoint_filename not in _model_cache:
-        from model.loader import load_model
-        from ai_clients.tokenizer import load_tokenizer
-
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        _model_cache[checkpoint_filename] = load_model(ckpt_path, device)
-
-        if _tokenizer is None:
-            _tokenizer = load_tokenizer()
-
-    return _model_cache[checkpoint_filename], _tokenizer
+    global _tokenizer
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model, _tokenizer = selection.select(checkpoint_filename, device, cache=_model_cache,
+                                         tokenizer=_tokenizer)
+    return model, _tokenizer
 
 
 def _format_prompt(messages: list[dict]) -> str:
@@ -177,13 +162,12 @@ def _active_modules_to_skip(model, active_modules: list[int] | None) -> set[int]
     return skip if skip else None
 
 
-def _stream_response(conversation_id: str, prompt: str, checkpoint_filename: str = "latest.pt",
+def _stream_response(conversation_id: str, prompt: str, model, tokenizer, checkpoint_filename: str = "latest.pt",
                      generation: GenerationParams = None, active_modules: list[int] = None,
                      generation_log: dict = None, user_name: str = "Trey", memory: dict = None):
     """Generator that streams tokens via SSE and persists the full response."""
     from cli_repl import stream_generate
 
-    model, tokenizer = _get_model_and_tokenizer(checkpoint_filename)
     device = next(model.parameters()).device
 
     gen = generation or GenerationParams()
@@ -382,11 +366,11 @@ def send_message(conversation_id: str, req: ChatMessageRequest):
     if status in ("locked", "training"):
         raise HTTPException(status_code=403, detail=f"Conversation is {status}")
 
-    checkpoint_filename = req.checkpoint or "latest.pt"
+    checkpoint_filename = "latest.pt" if req.checkpoint is None else req.checkpoint
 
     try:
-        model, _ = _get_model_and_tokenizer(checkpoint_filename)
-    except RuntimeError as e:
+        model, tokenizer = _get_model_and_tokenizer(checkpoint_filename)
+    except (OSError, ValueError, RuntimeError) as e:
         raise HTTPException(status_code=503, detail=str(e))
 
     # Resolve active_modules: default = all modules in the checkpoint
@@ -429,7 +413,7 @@ def send_message(conversation_id: str, req: ChatMessageRequest):
 
     return StreamingResponse(
         _stream_response(
-            conversation_id, prompt, checkpoint_filename,
+            conversation_id, prompt, model, tokenizer, checkpoint_filename,
             req.generation, active_modules, generation_log,
             req.user_name or "Trey",
             memory=memory,
@@ -470,8 +454,15 @@ def set_status(conversation_id: str, req: SetStatusRequest):
     return {"id": conversation_id, "status": updated.get("status")}
 
 
+class DreamRequest(BaseModel):
+    source: str = 'latest.pt'
+
+
 @api_router.post("/conversations/{conversation_id}/dream")
-def start_dream_cycle(conversation_id: str):
+def start_dream_cycle(conversation_id: str, req: DreamRequest | None = None):
+    from train.dream_cycle import ConversationChanged, DreamCycleJob
+    from train.ownership import WriterBusy
+
     conv = get_conversation(conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -481,16 +472,23 @@ def start_dream_cycle(conversation_id: str):
     if status == "training":
         raise HTTPException(status_code=409, detail="Dream cycle already running")
 
-    from train.dream_cycle import DreamCycleJob
-
-    # Mark as training immediately so UI reflects it
-    set_conversation_status(conversation_id, "training")
-
-    job = DreamCycleJob(conversation_id=conversation_id)
-    _dream_jobs[conversation_id] = job
-    job.start()
-
-    return {"status": "started"}
+    job = DreamCycleJob(conversation_id, source=req.source if req else 'latest.pt')
+    try:
+        job.admit(status)
+        _dream_jobs[conversation_id] = job
+        job.start()
+    except Exception as exc:
+        if _dream_jobs.get(conversation_id) is job:
+            del _dream_jobs[conversation_id]
+        code = 500
+        if job.prior_status is None:
+            if isinstance(exc, (WriterBusy, ConversationChanged)):
+                code = 409
+            elif isinstance(exc, ValueError):
+                code = 422
+        job.cleanup(str(exc) or type(exc).__name__)
+        raise HTTPException(status_code=code, detail=job.error) from exc
+    return {"status": "started", "source": job.operation.source}
 
 
 @api_router.get("/conversations/{conversation_id}/dream")

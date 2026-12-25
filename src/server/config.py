@@ -45,6 +45,7 @@ DATASETS_PATH = DATA_PATH / "datasets"
 DATASET_FILE = DATASETS_PATH / "datasets.json"
 
 CHECKPOINT_DIR      = DATA_PATH / "checkpoints"
+EXPORT_DIR          = DATA_PATH / "exports"
 CHECKPOINT_PATH     = Path(CHECKPOINT_DIR) / "latest.pt"
 
 TRAINING_LOG_DIR    = DATA_PATH / "training_log"

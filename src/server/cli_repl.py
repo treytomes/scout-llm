@@ -1,10 +1,10 @@
 # repl.py
 import torch
 from rich.console import Console
+from typer import BadParameter
 
 import config
-from ai_clients.tokenizer import load_tokenizer
-from model.loader import load_model
+from model import selection
 
 
 console = Console()
@@ -77,15 +77,22 @@ def stream_generate(model, tokenizer, prompt, device,
 
 
 # ── REPL ───────────────────────────────────────────────────────────────────
-def run_repl(checkpoint_path):
+def load_selection(name, device):
+    filename = name if name.startswith(selection.PREFIX) else f"{name}.pt"
+    try:
+        return selection.select(filename, device, legacy_dir=config.CHECKPOINT_PATH.parent)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise BadParameter(str(exc), param_hint="model") from exc
+
+
+def run_repl(name):
     """
     Simple CLI REPL for testing inference.
     """
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     console.print("[bold green]Loading model...[/bold green]")
-    model = load_model(checkpoint_path, device)
-    tokenizer = load_tokenizer()
+    model, tokenizer = load_selection(name, device)
     console.print("[bold green]Model ready.[/bold green]\n")
 
     try:

@@ -14,18 +14,13 @@ After training completes, sets conversation status → locked.
 import logging
 import threading
 import time
-from pathlib import Path
 from typing import Optional
 
 import config
+from chat import conversation_store as store
+from .development import Development
 
 logger = logging.getLogger(config.LOGGER_NAME)
-
-
-def _pending_count(adapters_dir) -> int:
-    """Return number of pending adapters without constructing a full manifest."""
-    from model.lora import LoRAManifest
-    return LoRAManifest(Path(adapters_dir)).pending_count()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -151,6 +146,10 @@ def _dpo_loss(model, chosen_ids, rejected_ids, beta=0.1):
 # Dream cycle job
 # ─────────────────────────────────────────────────────────────
 
+class ConversationChanged(RuntimeError):
+    """The selected conversation changed while loading its model."""
+
+
 class DreamCycleJob(threading.Thread):
     """
     Runs SFT + optional DPO on a single conversation, then locks it.
@@ -174,9 +173,12 @@ class DreamCycleJob(threading.Thread):
         sft_lr: float = 1e-5,
         dpo_lr: float = 1e-7,
         beta: float = 0.05,
+        *, source="latest.pt",
     ):
         super().__init__(daemon=True)
         self.conversation_id = conversation_id
+        self.operation = Development(source)
+        self.prior_status = None
         self.sft_epochs = sft_epochs
         self.dpo_epochs = dpo_epochs
         self.sft_lr = sft_lr
@@ -192,86 +194,64 @@ class DreamCycleJob(threading.Thread):
         self.dpo_steps = 0
         self.start_time: Optional[float] = None
 
+    def _set_status(self, status):
+        result = store.set_conversation_status(self.conversation_id, status)
+        if not result or result.get('id') != self.conversation_id or result.get('status') != status:
+            raise RuntimeError(f'Conversation did not enter {status} state')
+
+    def admit(self, previous):
+        self.operation.__enter__()
+        current = store.get_conversation(self.conversation_id)
+        if (not current or current.get('id') != self.conversation_id
+                or current.get('status', 'active') != previous):
+            raise ConversationChanged('Conversation changed; refresh before starting a dream')
+        self.prior_status = previous
+        self._set_status('training')
+
+    def cleanup(self, error=None):
+        problems = [error] if error else []
+        try:
+            if self.prior_status and not self.operation.outcome:
+                current = store.get_conversation(self.conversation_id)
+                if not current or current.get('id') != self.conversation_id:
+                    raise RuntimeError('Conversation missing or changed')
+                if current.get('status') == 'training':
+                    self._set_status(self.prior_status)
+                elif current.get('status', 'active') != self.prior_status:
+                    raise RuntimeError('Conversation state changed; not rolling back')
+        except Exception as exc:
+            problems.append(f'Rollback failed: {exc}')
+        finally:
+            try:
+                self.operation.close()
+            except Exception as exc:
+                problems.append(f'Cleanup failed: {exc}')
+        self.error = '; '.join(problems) or None
+        if self.error:
+            self.phase = 'failed'
+        self.running = False
+        self.completed = True
+
     def run(self):
-        from ai_clients.tokenizer import load_tokenizer
-        from model.loader import load_model
-        from model.lora import attach_lora, detach_lora, lora_state_dict, save_adapter_and_maybe_merge, load_base_lora
         from torch.optim import AdamW
         from torch.utils.data import DataLoader
-        from chat.conversation_store import get_conversation, set_conversation_status
 
         self.running = True
         self.start_time = time.time()
-
-        model = None
-
         try:
-            # ── Load conversation ──────────────────────────────────────────────
-            conv = get_conversation(self.conversation_id)
-            if conv is None:
-                raise RuntimeError(f"Conversation not found: {self.conversation_id}")
-
-            messages = conv.get("messages", [])
+            conv = store.get_conversation(self.conversation_id)
+            if not conv or conv.get('id') != self.conversation_id or conv.get('status') != 'training':
+                raise RuntimeError('Expected the admitted training conversation')
+            messages = conv.get('messages', [])
             if not messages:
-                raise RuntimeError("Conversation has no messages.")
-
+                raise RuntimeError('Conversation has no messages.')
             sft_text = _build_sft_text(messages)
             dpo_pairs = _extract_dpo_pairs(messages)
-
-            # ── Load model ─────────────────────────────────────────────────────
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            tokenizer = load_tokenizer()
-            ckpt_path = Path(config.CHECKPOINT_DIR) / "latest.pt"
-            model = load_model(ckpt_path, device)
-
-            block_size = config.BLOCK_SIZE
-
-            # ── Decide mode: LoRA (Module 1 frozen) vs direct ─────────────────
-            # LoRA mode engages once Module 1 is a frozen foundation.
-            # Direct mode is used during Module 1's own formation phase.
-            use_lora = (
-                len(model.expert_modules) >= 2 and
-                not any(p.requires_grad for p in model.expert_modules[1].parameters())
-            )
-            self.use_lora = use_lora
-
-            if use_lora:
-                logger.info("Dream cycle: Module 1 frozen — using LoRA adapter (r=%d α=%d)",
-                            config.LORA_RANK, config.LORA_ALPHA)
-                # Load base LoRA if it exists — it becomes the frozen inner layer.
-                # The per-conv LoRA will be stacked on top of it.
-                from model.lora import LoRALinear
-                base_lora_loaded = False
-                if config.LORA_BASE_PATH.exists():
-                    load_base_lora(
-                        model.expert_modules[1],
-                        base_lora_path=config.LORA_BASE_PATH,
-                        rank=config.LORA_RANK,
-                        alpha=config.LORA_ALPHA,
-                    )
-                    base_lora_loaded = True
-                    logger.info("Dream cycle: base LoRA loaded from %s", config.LORA_BASE_PATH)
-
-                # Stack per-conv LoRA on top (wraps base LoRA if present)
-                attach_lora(model.expert_modules[1], rank=config.LORA_RANK, alpha=config.LORA_ALPHA)
-
-                # Freeze everything; then enable only the outermost (per-conv) LoRA
-                for p in model.parameters():
-                    p.requires_grad = False
-                for block in model.expert_modules[1].blocks:
-                    for target in ("attn.qkv", "attn.out"):
-                        parts = target.split(".")
-                        parent = block
-                        for part in parts[:-1]:
-                            parent = getattr(parent, part)
-                        linear = getattr(parent, parts[-1])
-                        if isinstance(linear, LoRALinear):
-                            linear.lora_A.requires_grad = True
-                            linear.lora_B.requires_grad = True
-            else:
-                logger.info("Dream cycle: Module 1 not frozen — direct weight update mode")
-
-            model.train()
+            device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            tokenizer = self.operation.tokenizer
+            model = self.operation.begin(device)
+            block_size = model.max_seq
+            self.use_lora = use_lora = self.operation.kind != 'direct'
 
             # ── Build datasets and derive step counts ──────────────────────────
             sft_ds = _SFTDataset(sft_text, tokenizer, block_size)
@@ -381,98 +361,23 @@ class DreamCycleJob(threading.Thread):
             else:
                 logger.info("Dream cycle: no DPO pairs, skipping DPO pass.")
 
-            # ── Save / merge ───────────────────────────────────────────────────
-            self.phase = "locking"
-
-            import json as _json
-            meta_path = Path(config.CHECKPOINT_DIR) / "metadata.json"
-            meta = _json.loads(meta_path.read_text()) if meta_path.exists() else {}
-            ckpt_phase = meta.get("latest.pt", {}).get("phase", 0)
-            ckpt_step  = meta.get("latest.pt", {}).get("step", 0)
-
-            from train.train import save_checkpoint, _frozen_state
-
-            if use_lora:
-                # Token count of the SFT text — used as weight in the merge average
-                sft_token_count = len(tokenizer.encode(sft_text))
-
-                # Save this conversation's adapter; merge if threshold reached
-                merged = save_adapter_and_maybe_merge(
-                    model=model,
-                    module_index=1,
-                    conversation_id=self.conversation_id,
-                    adapters_dir=Path(config.LORA_ADAPTERS_DIR),
-                    merge_every=config.LORA_MERGE_EVERY,
-                    rank=config.LORA_RANK,
-                    alpha=config.LORA_ALPHA,
-                    token_weight=sft_token_count,
-                    base_lora_path=Path(config.LORA_BASE_PATH),
-                    base_decay=config.LORA_BASE_DECAY,
-                )
-                if merged:
-                    logger.info("Dream cycle: LoRA merge completed — saving merged checkpoint")
-                    save_checkpoint(
-                        config.CHECKPOINT_DIR,
-                        step=ckpt_step,
-                        model=model,
-                        optimizer=None,
-                        scheduler=None,
-                        cfg={
-                            "vocab_size": tokenizer.vocab_size,
-                            "block_size": block_size,
-                            "phase": ckpt_phase,
-                            **_frozen_state(model),
-                        },
-                    )
-                else:
-                    # Detach adapter without merging — base model unchanged
-                    detach_lora(model.expert_modules[1])
-                    logger.info("Dream cycle: adapter saved (merge in %d cycles)",
-                                config.LORA_MERGE_EVERY - _pending_count(config.LORA_ADAPTERS_DIR))
-            else:
-                # Direct mode — save updated weights immediately
-                save_checkpoint(
-                    config.CHECKPOINT_DIR,
-                    step=ckpt_step,
-                    model=model,
-                    optimizer=optimizer,
-                    scheduler=None,
-                    cfg={
-                        "vocab_size": tokenizer.vocab_size,
-                        "block_size": block_size,
-                        "phase": ckpt_phase,
-                        **_frozen_state(model),
-                    },
-                )
-
-            # ── Lock conversation ──────────────────────────────────────────────
-            set_conversation_status(self.conversation_id, "locked")
-            logger.info("Dream cycle complete. Conversation %s locked.", self.conversation_id)
-
-            self.phase = "done"
+            self.phase = 'locking'
+            self.operation.finish(len(tokenizer.encode(sft_text)))
+            self._set_status('locked')
+            self.phase = 'done'
             self.progress = 100
-
-        except Exception as e:
-            logger.exception("Dream cycle failed")
-            self.error = str(e)
-            # Revert conversation to full so user can retry
-            try:
-                from chat.conversation_store import set_conversation_status
-                set_conversation_status(self.conversation_id, "full")
-            except Exception:
-                pass
-            # Clean up LoRA wrappers if they were attached
-            if model is not None and hasattr(self, "use_lora") and self.use_lora:
-                try:
-                    detach_lora(model.expert_modules[1])
-                except Exception:
-                    pass
+        except Exception as exc:
+            logger.exception('Dream cycle failed')
+            self.error = str(exc) or type(exc).__name__
         finally:
-            self.running = False
-            self.completed = True
+            self.cleanup(self.error)
 
     def status(self) -> dict:
         return {
+            "source": self.operation.source,
+            "outcome": self.operation.outcome,
+            "generation": self.operation.generation,
+            "contribution_id": self.operation.contribution_id,
             "running": self.running,
             "completed": self.completed,
             "error": self.error,
