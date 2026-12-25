@@ -120,7 +120,7 @@ class Dataset:
                 splits = {'train': raw} if isinstance(raw, datasets.Dataset) else raw
                 features = datasets.Features({k: datasets.Value('string') for k in ('source', 'chunk')})
                 with fresh_stage(self._path_normalized) as stage:
-                    write_splits(stage, {k: normalizer.iter_rows(v) for k, v in splits.items()}, features)
+                    write_splits(stage, {k: normalizer.iter_rows(v, split=k) for k, v in splits.items()}, features)
             return
         if self._path_normalized.exists():
             shutil.rmtree(self._path_normalized)
