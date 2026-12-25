@@ -8,6 +8,22 @@ The goal is not a capable assistant. The goal is a model with genuine interiorit
 
 ---
 
+## Running tests
+
+Use Python 3.12 with CPU PyTorch and `requirements-test.txt` installed. Run
+`sh scripts/test-all.sh` from the repository root. CI uses the same command
+for pull requests and pushes to `main`. Tests must pass with no skips.
+
+The runner requires at least **80% Python line coverage** across `src/server`,
+including unexecuted files. It counts each statement once: 7,999/10,000 fails
+regardless of the rounded console percentage. Frontend, shell and scripts
+outside `src/server` are not measured. A focused test selection may not meet
+the project-wide threshold; run the full suite before submitting changes.
+
+Check `.test-results/` for `junit.xml`, `coverage.json` and `coverage.xml`,
+or download the `test-reports` CI artifact. Missing or invalid coverage fails
+the run. The workflow reports failure; GitHub merge restrictions are separate.
+
 ## Starting training safely
 
 Leave both freeze boxes unchecked. In Phase 0 (fresh, resume or optimizer reset),
