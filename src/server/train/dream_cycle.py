@@ -17,8 +17,8 @@ import time
 from typing import Optional
 
 import config
-from chat import conversation_store as store
 from .development import Development
+from . import dream_journal as journal
 
 logger = logging.getLogger(config.LOGGER_NAME)
 
@@ -146,10 +146,6 @@ def _dpo_loss(model, chosen_ids, rejected_ids, beta=0.1):
 # Dream cycle job
 # ─────────────────────────────────────────────────────────────
 
-class ConversationChanged(RuntimeError):
-    """The selected conversation changed while loading its model."""
-
-
 class DreamCycleJob(threading.Thread):
     """
     Runs SFT + optional DPO on a single conversation, then locks it.
@@ -194,38 +190,26 @@ class DreamCycleJob(threading.Thread):
         self.dpo_steps = 0
         self.start_time: Optional[float] = None
 
-    def _set_status(self, status):
-        result = store.set_conversation_status(self.conversation_id, status)
-        if not result or result.get('id') != self.conversation_id or result.get('status') != status:
-            raise RuntimeError(f'Conversation did not enter {status} state')
-
-    def admit(self, previous):
+    def admit(self, observed, previous=None):
         self.operation.__enter__()
-        current = store.get_conversation(self.conversation_id)
-        if (not current or current.get('id') != self.conversation_id
-                or current.get('status', 'active') != previous):
-            raise ConversationChanged('Conversation changed; refresh before starting a dream')
-        self.prior_status = previous
-        self._set_status('training')
+        self.prior_status = observed.get('status', 'active')
+        journal.reserve(self, observed, previous)
 
     def cleanup(self, error=None):
         problems = [error] if error else []
+        log = self.operation.journal
         try:
-            if self.prior_status and not self.operation.outcome:
-                current = store.get_conversation(self.conversation_id)
-                if not current or current.get('id') != self.conversation_id:
-                    raise RuntimeError('Conversation missing or changed')
-                if current.get('status') == 'training':
-                    self._set_status(self.prior_status)
-                elif current.get('status', 'active') != self.prior_status:
-                    raise RuntimeError('Conversation state changed; not rolling back')
-        except Exception as exc:
-            problems.append(f'Rollback failed: {exc}')
+            if log and error:
+                decision, intent = log.inspect()
+                if decision == 'abort':
+                    log.abort(intent)
+        except Exception:
+            problems.append('Rollback failed or evidence uncertain. Inspect dream status.')
         finally:
             try:
                 self.operation.close()
-            except Exception as exc:
-                problems.append(f'Cleanup failed: {exc}')
+            except Exception:
+                problems.append('Cleanup failed; check writer ownership.')
         self.error = '; '.join(problems) or None
         if self.error:
             self.phase = 'failed'
@@ -239,10 +223,8 @@ class DreamCycleJob(threading.Thread):
         self.running = True
         self.start_time = time.time()
         try:
-            conv = store.get_conversation(self.conversation_id)
-            if not conv or conv.get('id') != self.conversation_id or conv.get('status') != 'training':
-                raise RuntimeError('Expected the admitted training conversation')
-            messages = conv.get('messages', [])
+            self.operation.journal.current()
+            messages = self.snapshot
             if not messages:
                 raise RuntimeError('Conversation has no messages.')
             sft_text = _build_sft_text(messages)
@@ -362,14 +344,16 @@ class DreamCycleJob(threading.Thread):
                 logger.info("Dream cycle: no DPO pairs, skipping DPO pass.")
 
             self.phase = 'locking'
+            journal.check(journal.settings(self) == self.operation.journal.record['settings'])
             self.operation.finish(len(tokenizer.encode(sft_text)))
-            self._set_status('locked')
+            self.operation.journal.complete()
             self.phase = 'done'
             self.progress = 100
         except Exception as exc:
-            logger.exception('Dream cycle failed')
-            self.error = str(exc) or type(exc).__name__
+            logger.error('Dream cycle failed: %s', type(exc).__name__)
+            self.error = 'Dream failed; inspect the operation before continuing.'
         finally:
+            self.snapshot = None
             self.cleanup(self.error)
 
     def status(self) -> dict:

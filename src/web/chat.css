@@ -604,6 +604,9 @@ body {
 }
 
 .dream-modal {
+  max-height: 90vh;
+  box-sizing: border-box;
+  overflow-y: auto;
   overflow-wrap: anywhere;
   background: var(--panel, #1a1e2a);
   border: 1px solid var(--border);
@@ -634,6 +637,10 @@ body {
   text-transform: uppercase;
   letter-spacing: 0.05em;
   animation: pulse 1.5s ease-in-out infinite;
+}
+
+#dreamOutcome, #dreamIdentity {
+  white-space: pre-line;
 }
 
 .dream-modal-phase.done {
@@ -680,6 +687,7 @@ body {
 }
 
 .dream-modal-footer {
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   display: flex;

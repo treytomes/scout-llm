@@ -33,16 +33,21 @@ def fresh_stage(destination):
     if os.path.lexists(destination):
         raise FileExistsError(f'Choose a fresh destination; already exists: {destination}')
     destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f'.{destination.name}-', dir=destination.parent) as stage:
+        yield Path(stage)
+        rename_noreplace(Path(stage), destination)
+
+
+def rename_noreplace(stage, destination):
+    """Install a verified sibling without replacing an existing destination."""
     rename = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
     if rename is None:
         raise RuntimeError('Atomic no-replace publication requires renameat2')
     rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    with TemporaryDirectory(prefix=f'.{destination.name}-', dir=destination.parent) as stage:
-        yield Path(stage)
-        # AT_FDCWD and RENAME_NOREPLACE, respectively. No check-then-replace fallback.
-        if rename(-100, os.fsencode(stage), -100, os.fsencode(destination), 1):
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code), str(destination))
+    # AT_FDCWD and RENAME_NOREPLACE, respectively. No check-then-replace fallback.
+    if rename(-100, os.fsencode(stage), -100, os.fsencode(destination), 1):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(destination))
 
 
 class _Ids:
