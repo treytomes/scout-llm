@@ -1,6 +1,7 @@
 from collections.abc import Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
+import logging
 import re
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -17,35 +18,69 @@ _SOURCE = 'DailyDialog'
 _GARBAGE_RE = re.compile(r'[<>]{2,}')
 
 
-def _index(db: sqlite3.Connection, data: Iterable[dict]) -> None:
-    # The first surviving row is also the ordering key. Keep rejected turns
-    # out of both tables and store each (possibly textual) dialogue ID once.
+def _index(db: sqlite3.Connection, data: Iterable[dict], split: str) -> None:
     db.executescript('''
-        CREATE TABLE dialogs(first_row INTEGER PRIMARY KEY, dialog_id UNIQUE NOT NULL,
-                             size INTEGER NOT NULL, turns INTEGER NOT NULL);
+        CREATE TABLE dialogs(first_row INTEGER PRIMARY KEY, dialog_id TEXT UNIQUE NOT NULL,
+                             size INTEGER NOT NULL DEFAULT 0, survivors INTEGER NOT NULL DEFAULT 0,
+                             reason TEXT);
         CREATE TABLE utterances(first_row INTEGER, position INTEGER, text TEXT NOT NULL,
                                 PRIMARY KEY(first_row, position)) WITHOUT ROWID;
     ''')
     for i, row in enumerate(data):
-        raw = row.get('utterance', '')
-        check_text(raw, f'DailyDialog row {i} utterance')
+        location = f'DailyDialog {split} row {i}'
+        key = row.get('dialog_id')
+        # Separate integer and string IDs without SQLite's signed 64-bit limit.
+        if isinstance(key, int) and not isinstance(key, bool):
+            identity = f'i:{key}'
+        elif isinstance(key, str) and key.strip():
+            identity = f's:{key}'
+        else:
+            raise ValueError(f'{location}: expected integer or nonblank string dialog_id')
+        raw = row.get('utterance')
+        check_text(raw, f'{location} utterance')
         text = fix_pretokenized_spacing(raw.strip())
-        if not 3 <= len(text.split()) <= MAX_WORDS_PER_TURN or _GARBAGE_RE.search(text):
+        group = db.execute('SELECT first_row, size, reason FROM dialogs WHERE dialog_id = ?',
+                           (identity,)).fetchone()
+        if group is None:
+            db.execute('INSERT INTO dialogs(first_row, dialog_id) VALUES (?, ?)', (i, identity))
+            group = (i, 0, None)
+        first, previous, reason = group
+        failure = None
+        if not 3 <= len(text.split()) <= MAX_WORDS_PER_TURN:
+            failure = 'length'
+        elif _GARBAGE_RE.search(text):
+            failure = 'garbage'
+        if failure:
+            if reason is None:
+                db.execute('UPDATE dialogs SET reason = ? WHERE first_row = ?', (failure, first))
+                db.execute('DELETE FROM utterances WHERE first_row = ?', (first,))
             continue
-        key = row['dialog_id']
-        group = db.execute('SELECT first_row, size FROM dialogs WHERE dialog_id = ?', (key,)).fetchone()
-        first, previous = group if group else (i, 0)
+
+        # Even after rejection, enforce the old survivor payload bound and
+        # count survivors for the yield comparison, without retaining text.
         size = previous + len(text.encode('utf-8'))
         if size > MAX_BYTES:
-            raise ValueError(f'DailyDialog row {i} group {key}: {size} bytes exceeds limit {MAX_BYTES}')
-        if group:
-            db.execute('UPDATE dialogs SET size = ?, turns = turns + 1 WHERE first_row = ?', (size, first))
-        else:
-            db.execute('INSERT INTO dialogs VALUES (?, ?, ?, 1)', (first, key, size))
-        db.execute('INSERT INTO utterances VALUES (?, ?, ?)', (first, i, text))
+            raise ValueError(f'{location} group {key}: {size} bytes exceeds limit {MAX_BYTES}')
+        db.execute('UPDATE dialogs SET size = ?, survivors = survivors + 1 WHERE first_row = ?',
+                   (size, first))
+        if reason is None:
+            db.execute('INSERT INTO utterances VALUES (?, ?, ?)', (first, i, text))
+
+    db.execute("UPDATE dialogs SET reason = 'too_few' WHERE reason IS NULL AND survivors < ?",
+               (MIN_TURNS,))
+    db.execute('DELETE FROM utterances WHERE first_row IN '
+               "(SELECT first_row FROM dialogs WHERE reason = 'too_few')")
+    counts = dict(db.execute('SELECT reason, count(*) FROM dialogs GROUP BY reason'))
+    total = sum(counts.values())
+    accepted = counts.get(None, 0)
+    old_eligible, = db.execute('SELECT count(*) FROM dialogs WHERE survivors >= ?', (MIN_TURNS,)).fetchone()
+    logging.getLogger(__name__).info(
+        'DailyDialog %s: total=%d accepted=%d rejected=%d length=%d garbage=%d too_few=%d old_eligible=%d',
+        split, total, accepted, total - accepted, counts.get('length', 0), counts.get('garbage', 0),
+        counts.get('too_few', 0), old_eligible)
 
 
-def _render(db: sqlite3.Connection, first: int, key) -> dict[str, str]:
+def _render(db: sqlite3.Connection, first: int, key: str, split: str) -> dict[str, str]:
     turns = db.execute('SELECT text FROM utterances WHERE first_row = ? ORDER BY position', (first,))
     tagged = [(config.USER_NAME if i % 2 == 0 else config.MODEL_NAME, text)
               for i, (text,) in enumerate(turns)]
@@ -56,7 +91,7 @@ def _render(db: sqlite3.Connection, first: int, key) -> dict[str, str]:
             text = re.sub(rf'\b{re.escape(char_name)}\b', tag_name, text)
         lines.append(f'[{tag}] {text}')
     chunk = '\n'.join(lines) + f'\n{EOS}'
-    check_text(_SOURCE + chunk, f'DailyDialog group {key} rendered output')
+    check_text(_SOURCE + chunk, f'DailyDialog {split} row {first} group {key} rendered output')
     return {'source': _SOURCE, 'chunk': chunk}
 
 
@@ -67,21 +102,21 @@ class DailyDialogNormalizer(IDatasetNormalizer):
 
     peak_active_groups = 0
 
-    def iter_rows(self, data: Iterable[dict]) -> Iterator[dict[str, str]]:
-        """Index a split once, then yield source/chunk rows in first-surviving order.
+    def iter_rows(self, data: Iterable[dict], *, split: str = 'train') -> Iterator[dict[str, str]]:
+        """Index a split once, then yield source/chunk rows in first-appearance order.
 
         Close the iterator on early exit to release the temporary SQLite index.
         """
         self.peak_active_groups = 0
         active = 0
         with TemporaryDirectory() as tmp, closing(sqlite3.connect(Path(tmp) / 'groups.db')) as db:
-            _index(db, data)
-            groups = db.execute('SELECT first_row, dialog_id FROM dialogs WHERE turns >= ? ORDER BY first_row',
-                                (MIN_TURNS,))
+            _index(db, data, split)
+            groups = db.execute('SELECT first_row, dialog_id FROM dialogs '
+                                'WHERE reason IS NULL ORDER BY first_row')
             for first, key in groups:
                 active += 1
                 self.peak_active_groups = max(self.peak_active_groups, active)
-                row = _render(db, first, key)
+                row = _render(db, first, key[2:], split)
                 active -= 1
                 yield row
 

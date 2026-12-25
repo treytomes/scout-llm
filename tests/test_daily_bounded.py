@@ -14,11 +14,11 @@ def turn(key, text):
 
 
 def interleaved(count):
-    yield turn(0, 'too short')
+    yield turn(-2, 'too short')
     yield turn(-1, 'only one turn')
     for _ in range(100):
         for bad in ('', 'two words', 'a bad >> turn', 'word ' * 121):
-            yield turn(0, bad)
+            yield turn(-2, bad)
     for step in range(4):
         for key in range(count - 1, -1, -1):
             yield turn(key, f'group {key} step {step} .')
@@ -70,7 +70,7 @@ def sample(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('count', [0, 3, 53])
-def test_sample_first_surviving_order(count, sample, monkeypatch):
+def test_sample_first_accepted_order(count, sample, monkeypatch):
     monkeypatch.setattr(hf, 'load_from_disk', lambda _: interleaved(count))
     monkeypatch.setattr(DailyDialogNormalizer, 'normalize_dataset',
                         lambda *_: pytest.fail('sample built a full dataset'))
@@ -102,10 +102,10 @@ def test_failed_sample_preserves_previous_output(sample, monkeypatch):
     assert list(sample.OUT_DIR.iterdir()) == [path]
 
 
-def test_late_vocative_applies_to_earlier_turns_and_rejects_do_not_count():
+def test_late_vocative_applies_to_earlier_intact_turns():
     rows = [turn('id', text) for text in (
-        'I saw Jim yesterday .', 'not enough', 'I heard that story .',
-        'no >> thanks', 'Hey Jim , are you there ?', 'I am here .')]
+        'I saw Jim yesterday .', 'I heard that story .',
+        'Hey Jim , are you there ?', 'I am here .')]
     assert list(DailyDialogNormalizer().iter_rows(rows)) == [{
         'source': 'DailyDialog',
         'chunk': ('[Trey] I saw Scout yesterday.\n[Scout] I heard that story.\n'

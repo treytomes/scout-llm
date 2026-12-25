@@ -76,14 +76,14 @@ class BatchPeaks:
     rows: int = 0
 
 
-def _batches(rows, split, peaks):
+def _batches(rows, split, peaks, max_records=MAX_RECORDS):
     batch = []
     size = 0
     for i, row in enumerate(rows):
         payload = sum(len(v.encode('utf-8')) for v in row.values() if isinstance(v, str))
         if payload > MAX_BYTES:
             raise ValueError(f'{split} row {i}: {payload} bytes exceeds limit {MAX_BYTES}')
-        if batch and (len(batch) == MAX_RECORDS or size + payload > MAX_BYTES):
+        if batch and (len(batch) == max_records or size + payload > MAX_BYTES):
             yield batch
             batch = []
             size = 0
@@ -96,12 +96,14 @@ def _batches(rows, split, peaks):
         yield batch
 
 
-def write_splits(destination, splits, features):
+def write_splits(destination, splits, features, max_records=MAX_RECORDS):
     """Write an HF DatasetDict without a second, unconstrained save_to_disk pass.
 
     Let datasets create its own empty one-shard layout and metadata. Stream
     bounded batches to that staged shard and give the data a content fingerprint.
     """
+    if not 1 <= max_records <= MAX_RECORDS:
+        raise ValueError('Invalid batch limit')
     destination = Path(destination)
     peaks = BatchPeaks()
     for split, rows in splits.items():
@@ -116,7 +118,7 @@ def write_splits(destination, splits, features):
         shard, = state['_data_files']
         path = folder / shard['filename']
         with ArrowWriter(features=features, path=str(path), writer_batch_size=MAX_RECORDS) as writer:
-            for batch in _batches(rows, split, peaks):
+            for batch in _batches(rows, split, peaks, max_records):
                 writer.write_batch({key: [row[key] for row in batch] for key in features})
             writer.finalize()
         with path.open('rb') as stream:

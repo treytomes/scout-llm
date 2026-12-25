@@ -61,9 +61,9 @@ Renaming creates a consistent training interface but does not transform a generi
 
 ### DailyDialog
 
-`daily_dialog_normalizer.py` repairs pretokenized spacing, groups accepted utterances by `dialog_id`, requires at least four surviving turns, rewrites detected vocative names, alternates participant tags, and appends EOS. Utterances outside 3–120 words or containing the markup pattern are discarded.
+`daily_dialog_normalizer.py` groups by `dialog_id` within each split and repairs pretokenized spacing. A conversation needs at least four turns. Any turn outside 3–120 words or matching the garbage pattern rejects the entire conversation, even when that turn arrives late. This prevents a removed turn from reversing the remaining speakers. Invalid IDs, missing or non-text utterances and oversized payloads stop the operation.
 
-Because filtering happens before regrouping, removing individual turns can change alternation and conversational continuity. Inspect normalized examples rather than trusting acceptance counts alone.
+For intact two-party DailyDialog groups only, the normalizer alternates configured participant names in original turn order, rewrites detected vocatives and appends EOS. This is a dataset convention, not a general rule for named speakers.
 
 ### WildChat
 
@@ -73,9 +73,18 @@ The code computes whether later turns contain callbacks but does **not** require
 
 ## Mixing calm and friction dialogue
 
-`scripts/merge_dialogue_datasets.py` loads both raw corpora, concatenates and shuffles with seed 42, overwrites `scout_dialogue/raw`, then normalizes/tokenizes. Its rationale is to avoid teaching a separate “friction mode”: real conversations mix conditions.
+`scripts/merge_dialogue_datasets.py` interleaves calm and friction **within each split** (default seed 42). Never use a previously merged copy as an original. The historical in-place command could add friction repeatedly and drop holdouts. Inspect independent source records and backups first. No content check can prove that an old directory is pristine. If uncertain, stop; do not attempt to unmix it.
 
-The actual ratio follows available row counts; there is no target-ratio sampler. Re-running against an already merged destination can duplicate friction examples, so preserve original sources and record a one-time merge manifest. Main training's multi-dataset concatenation also samples by dataset item counts, not an explicit token-weighted curriculum.
+1. Preview with `python scripts/merge_dialogue_datasets.py --dry-run --no-pipeline`. Both `scout_dialogue/raw` and `scout_dialogue_friction/raw` must contain nonempty training data. Exact text shared across splits or sources is refused; same-source repeats in one split keep distinct identities.
+2. Choose a **fresh** name already registered in `data/datasets/datasets.json` with `"normalizer": "ScoutDialogueNormalizer"`, for example `dialogue_v1`. Registration, data selection and defaults are never changed by the command. Full preparation requires the configured tokenizer in the local cache. Preview the full version with `--dry-run --destination dialogue_v1`.
+3. Only after verifying both sources, run `python scripts/merge_dialogue_datasets.py --destination dialogue_v1 --confirm-originals`. Add `--seed N` to choose another deterministic ordering. `--no-pipeline` writes a raw-only version, **not** training data. `--dry-run` takes precedence over publication and never requires confirmation.
+4. Inspect the reported version and counts. `manifest.json` binds inputs, mode, seed and applicable tokenizer; `rows.jsonl` links split and position to original source, ordinal, optional ID and content digests. The order is a split-local sort by the hash of seed and original identity, not the historical shuffle. Explicitly select the verified full dataset by its new name. Do not reprocess it in place.
+
+A complete identical rerun verifies and reuses the existing version. After an interruption, retry the same command if nothing was installed. If the destination is incomplete, damaged, changed or raw-only when full output is wanted, preserve it and choose another registered name. A competing writer cannot replace a published version. Keep original and historical data untouched.
+
+**Speaker identity:** The merge preserves the supplied dialogue literally, including names, repeated turns by the same speaker and terminal markers. Alternation is specific to the two-party DailyDialog source, not a rule for all Scout conversations. For newly prepared DailyDialog splits a single turn failing the existing filters rejects the entire conversation. With INFO logging, compare `accepted` with `old_eligible` (at least four previously surviving turns); `length`, `garbage` and `too_few` count rejection reasons. Sampling reports the full indexed split but renders only its first 50 accepted groups. Use a fresh destination for reprocessing.
+
+The actual ratio follows available row counts; there is no target-ratio sampler. A verified repeat does not add friction examples. Main training's multi-dataset concatenation also samples by dataset item counts, not an explicit token-weighted curriculum.
 
 ## Reflective corpus: selected versus activated
 
@@ -95,7 +104,7 @@ Only **Seneca, Meditations, and Anne Frank** currently have `m2_*` entries in th
 
 - Reflective source: up to 16 MiB UTF-8 per raw row. Existing splitters may materialize that row and its units. At the dataset library boundary a single row must be read before its size can be checked. Local files are read with a cap before decoding.
 - Cleaned units above 1 MiB are deferred before encoding. Below 64 tokens or above 16,384 tokens, defer intact; subclasses with `defer_oversized` use 2,048 as the upper bound. These are preparation limits, not model context sizes. A long accepted passage crosses training windows without acquiring artificial EOS markers.
-- DailyDialog, conversion and planning: 1 MiB per input text, file or retained group. The planner rejects oversize inputs with HTTP 422. DailyDialog filters before disk-backed grouping, orders by first surviving turn, and renders one complete group at a time. Sampling takes the first 50 accepted groups, not the first 50 source rows. Conversion sorts filenames on disk and writes a fresh `train/text` dataset. Existing speaker attribution policy is unchanged.
+- DailyDialog, conversion and planning: 1 MiB per input text, file or retained group. The planner rejects oversize inputs with HTTP 422. DailyDialog records rejection markers during disk-backed grouping, orders accepted groups by first appearance, and renders one complete group at a time. Sampling takes the first 50 accepted groups, not the first 50 source rows. Conversion sorts filenames on disk and writes a fresh `train/text` dataset.
 - New derived Arrow writes: at most 64 records and 1 MiB of UTF-8 text fields per batch, including metadata. A single output above that payload cap fails rather than truncating. Reports and deferred text stream separately. Allow disk space for temporary SQLite indices and staging. Byte ceilings do **not** cap process RSS: tokenizer state, decoded objects, Arrow buffers, file mappings and filesystem cache add overhead.
 
 ## Corpus audit needed before stronger claims
