@@ -1,6 +1,8 @@
+from contextlib import ExitStack
+from functools import wraps
 import json
 import logging
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 import torch
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
@@ -10,6 +12,7 @@ from model import selection
 
 logger = logging.getLogger(config.LOGGER_NAME)
 from chat.conversation_store import (
+    Conflict, MissingConversation, check_writable, send_guard,
     list_conversations,
     create_conversation,
     get_conversation,
@@ -312,10 +315,28 @@ def get_conversation_detail(conversation_id: str):
     conv = get_conversation(conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return conv
+    # Operation records include private filesystem evidence. Only the scoped
+    # dream status endpoint exposes a public summary.
+    return {k: v for k, v in conv.items() if k not in ('dream', 'dream_history')}
+
+
+def _mutation(endpoint):
+    @wraps(endpoint)
+    def checked(conversation_id, *args, **kwargs):
+        try:
+            return endpoint(conversation_id, *args, **kwargs)
+        except MissingConversation as exc:
+            raise HTTPException(404, 'Conversation not found') from exc
+        except Conflict as exc:
+            conv = get_conversation(conversation_id)
+            if conv and conv.get('status') == 'locked':
+                raise HTTPException(403, 'Conversation is locked') from exc
+            raise HTTPException(409, str(exc)) from exc
+    return checked
 
 
 @api_router.patch("/conversations/{conversation_id}")
+@_mutation
 def rename_conversation_endpoint(conversation_id: str, req: RenameConversationRequest):
     conv = rename_conversation(conversation_id, req.title)
     if conv is None:
@@ -324,6 +345,7 @@ def rename_conversation_endpoint(conversation_id: str, req: RenameConversationRe
 
 
 @api_router.delete("/conversations/{conversation_id}")
+@_mutation
 def delete_conversation_endpoint(conversation_id: str):
     result = delete_conversation(conversation_id)
     if not result:
@@ -357,15 +379,69 @@ def _retrieve_memory(messages: list[dict]) -> dict | None:
         return None
 
 
+class _SendBody:
+    """Keep ownership even before the first chunk; support explicit iterator close."""
+
+    def __init__(self, iterator, ownership):
+        self.iterator = iterator
+        self.ownership = ownership
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self.closed:
+            raise StopAsyncIteration
+        try:
+            return await anext(self.iterator)
+        except (Conflict, MissingConversation):
+            await self.aclose()
+            return 'data: {"error":"Conversation changed during send","status":409}\n\n'
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                await self.iterator.aclose()
+            finally:
+                self.ownership.close()
+
+
+class _SendResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        # A disconnected client may stop consuming before the next __anext__.
+        with self.body_iterator.ownership.pop_all():
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                await self.body_iterator.aclose()
+
+
 @api_router.post("/conversations/{conversation_id}/message")
+@_mutation
 def send_message(conversation_id: str, req: ChatMessageRequest):
     conv = get_conversation(conversation_id)
     if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    status = conv.get("status", "active")
-    if status in ("locked", "training"):
-        raise HTTPException(status_code=403, detail=f"Conversation is {status}")
+        raise HTTPException(404, 'Conversation not found')
+    with ExitStack() as ownership:
+        # Only persistent records have a store identity; never create lock paths
+        # for transient, in-memory conversations.
+        if 'id' in conv:
+            ownership.enter_context(send_guard(conversation_id))
+            conv = get_conversation(conversation_id)
+            if conv is None:
+                raise HTTPException(404, 'Conversation not found')
+        check_writable(conv)
+        response = _prepare_send(conversation_id, req)
+        response.body_iterator = _SendBody(response.body_iterator, ownership.pop_all())
+        return response
 
+
+def _prepare_send(conversation_id: str, req: ChatMessageRequest):
     checkpoint_filename = "latest.pt" if req.checkpoint is None else req.checkpoint
 
     try:
@@ -389,7 +465,7 @@ def send_message(conversation_id: str, req: ChatMessageRequest):
     append_message(conversation_id, "user", req.message,
                    checkpoint=checkpoint_filename, active_modules=active_modules,
                    generation=generation_log, user_name=req.user_name)
-    conv = get_conversation(conversation_id)
+    conv = get_conversation_detail(conversation_id)
 
     # Memory retrieval — search after appending so the new message is included
     already_injected = {
@@ -411,7 +487,7 @@ def send_message(conversation_id: str, req: ChatMessageRequest):
 
     prompt = _format_prompt(prompt_messages)
 
-    return StreamingResponse(
+    return _SendResponse(
         _stream_response(
             conversation_id, prompt, model, tokenizer, checkpoint_filename,
             req.generation, active_modules, generation_log,
@@ -427,6 +503,7 @@ def send_message(conversation_id: str, req: ChatMessageRequest):
 
 
 @api_router.patch("/conversations/{conversation_id}/messages/{message_index}")
+@_mutation
 def edit_message(conversation_id: str, message_index: int, req: EditMessageRequest):
     conv = get_conversation(conversation_id)
     if conv is None:
@@ -440,6 +517,7 @@ def edit_message(conversation_id: str, message_index: int, req: EditMessageReque
 
 
 @api_router.patch("/conversations/{conversation_id}/status")
+@_mutation
 def set_status(conversation_id: str, req: SetStatusRequest):
     conv = get_conversation(conversation_id)
     if conv is None:
@@ -447,10 +525,14 @@ def set_status(conversation_id: str, req: SetStatusRequest):
     current = conv.get("status", "active")
     if current == "locked":
         raise HTTPException(status_code=403, detail="Conversation is locked")
+    if current == 'training':
+        raise Conflict('Conversation is training')
     # Only allow manual transitions: active ↔ full
     if req.status not in ("active", "full"):
         raise HTTPException(status_code=400, detail="Manual status must be 'active' or 'full'")
     updated = set_conversation_status(conversation_id, req.status)
+    if updated is None:
+        raise HTTPException(404, "Conversation not found")
     return {"id": conversation_id, "status": updated.get("status")}
 
 
@@ -458,42 +540,85 @@ class DreamRequest(BaseModel):
     source: str = 'latest.pt'
 
 
-@api_router.post("/conversations/{conversation_id}/dream")
-def start_dream_cycle(conversation_id: str, req: DreamRequest | None = None):
-    from train.dream_cycle import ConversationChanged, DreamCycleJob
+class DreamAction(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    operation_id: str = Field(pattern='^[0-9a-f]{32}$')
+    revision: int = Field(ge=0)
+
+
+def _operation(conv, action):
+    current = conv.get('dream') or {}
+    if not isinstance(current, dict) or (current.get('operation_id'), current.get('revision')) != (action.operation_id, action.revision):
+        raise HTTPException(409, 'Stale operation or revision. Refresh dream status.')
+    return current
+
+
+def _launch(cid, source, action=None):
+    from train.dream_cycle import DreamCycleJob
     from train.ownership import WriterBusy
+    from train import dream_journal as journal
 
-    conv = get_conversation(conversation_id)
+    conv = get_conversation(cid)
     if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    status = conv.get("status", "active")
-    if status == "locked":
-        raise HTTPException(status_code=403, detail="Conversation is already locked")
-    if status == "training":
-        raise HTTPException(status_code=409, detail="Dream cycle already running")
-
-    job = DreamCycleJob(conversation_id, source=req.source if req else 'latest.pt')
+        raise HTTPException(404 if not action else 409, 'Conversation not found')
+    previous = _operation(conv, action) if action else None
+    if previous and previous.get('state') != 'retryable':
+        raise HTTPException(409, 'Operation is not retryable')
+    status = conv.get('status', 'active')
+    if status == 'locked':
+        raise HTTPException(403, 'Conversation is locked')
+    if status == 'training':
+        raise HTTPException(409, 'Dream already reserved. Refresh dream status.')
+    if previous:
+        source = previous['source']
+    job = DreamCycleJob(cid, source=source)
     try:
-        job.admit(status)
-        _dream_jobs[conversation_id] = job
+        job.admit(conv, previous)
+        _dream_jobs[cid] = job
+        snapshot = journal.snapshot(job.operation.journal.record, 'running')
         job.start()
     except Exception as exc:
-        if _dream_jobs.get(conversation_id) is job:
-            del _dream_jobs[conversation_id]
-        code = 500
-        if job.prior_status is None:
-            if isinstance(exc, (WriterBusy, ConversationChanged)):
-                code = 409
-            elif isinstance(exc, ValueError):
-                code = 422
-        job.cleanup(str(exc) or type(exc).__name__)
-        raise HTTPException(status_code=code, detail=job.error) from exc
-    return {"status": "started", "source": job.operation.source}
+        if _dream_jobs.get(cid) is job:
+            del _dream_jobs[cid]
+        job.cleanup('Dream launch failed.')
+        if isinstance(exc, (WriterBusy, Conflict)):
+            raise HTTPException(409, str(exc)) from exc
+        if job.prior_status is None and isinstance(exc, ValueError):
+            raise HTTPException(409 if previous else 422, 'Invalid or unavailable dream source.') from exc
+        raise HTTPException(500, job.error) from exc
+    return dict(snapshot, status='started')
 
 
-@api_router.get("/conversations/{conversation_id}/dream")
-def dream_status(conversation_id: str):
-    job = _dream_jobs.get(conversation_id)
-    if job is None:
-        return {"running": False, "completed": False, "phase": "none", "progress": 0}
-    return job.status()
+@api_router.post('/conversations/{conversation_id}/dream')
+def start_dream_cycle(conversation_id: str, req: DreamRequest | None = None):
+    return _launch(conversation_id, req.source if req else 'latest.pt')
+
+
+@api_router.get('/conversations/{conversation_id}/dream')
+def dream_status(conversation_id: str, operation_id: str | None = None):
+    from train import dream_journal as journal
+    try:
+        return journal.discover(conversation_id, operation_id, _dream_jobs.get(conversation_id))
+    except LookupError as exc:
+        raise HTTPException(404, 'Unknown dream operation') from exc
+
+
+@api_router.post('/conversations/{conversation_id}/dream/retry')
+def retry_dream(conversation_id: str, req: DreamAction):
+    return _launch(conversation_id, None, req)
+
+
+@api_router.post('/conversations/{conversation_id}/dream/reconcile')
+def reconcile_dream(conversation_id: str, req: DreamAction):
+    from train import dream_journal as journal
+    from train.ownership import WriterBusy
+    record = _operation(get_conversation(conversation_id) or {}, req)
+    try:
+        with journal.owned(record):
+            log = journal.Journal(record)
+            decision, intent = log.reconcile()
+            return journal.resolved(log.record, decision, intent)
+    except (WriterBusy, Conflict, ValueError, KeyError) as exc:
+        raise HTTPException(409, 'Dream is busy or evidence conflicts. Refresh and inspect.') from exc
+    except Exception as exc:
+        raise HTTPException(500, 'Reconciliation interrupted. Preserve evidence and refresh.') from exc

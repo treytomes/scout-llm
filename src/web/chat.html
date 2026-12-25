@@ -76,18 +76,22 @@
 <div class="dream-modal-backdrop" id="dreamModalBackdrop" style="display:none">
   <div class="dream-modal" id="dreamModal">
     <div class="dream-modal-header">
-      <span class="dream-modal-title">Committing to memory</span>
+      <span class="dream-modal-title">Dream status</span>
       <span class="dream-modal-phase" id="dreamModalPhase">—</span>
     </div>
     <div class="dream-modal-progress-track">
       <div class="dream-modal-progress-fill" id="dreamModalProgressFill"></div>
     </div>
+    <div id="dreamIdentity"></div>
     <div id="dreamSourceInfo"></div>
     <div class="dream-modal-log" id="dreamModalLog"></div>
     <div id="dreamOutcome" role="status"></div>
     <div class="dream-modal-footer">
       <span class="dream-modal-elapsed" id="dreamModalElapsed"></span>
-      <button hidden id="dreamClose">Close</button>
+      <button hidden id="dreamReconcile">Reconcile</button>
+      <button hidden id="dreamRetry">Retry</button>
+      <button id="dreamRefresh">Refresh</button>
+      <button id="dreamClose">Close</button>
     </div>
   </div>
 </div>

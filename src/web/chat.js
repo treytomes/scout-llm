@@ -13,6 +13,12 @@ let generationDefaults = null;
 let generationParams = {};
 let userName = "Trey";
 let dreamPollTimer = null;
+let dreamGeneration = 0;
+const dreamBackdrop = document.getElementById("dreamModalBackdrop");
+const dreamRefresh = document.getElementById("dreamRefresh");
+const dreamRetry = document.getElementById("dreamRetry");
+const dreamReconcile = document.getElementById("dreamReconcile");
+const dreamPhase = document.getElementById("dreamModalPhase");
 
 // ── API ──────────────────────────────────────────────────────────────────────
 
@@ -80,17 +86,14 @@ async function apiSetStatus(conversationId, status) {
     return res.ok;
 }
 
-async function apiStartDream(conversationId, source) {
-    const res = await fetch(`/api/chat/conversations/${conversationId}/dream`, {
+async function apiDream(id, action, body, operationId) {
+    const path = `/api/chat/conversations/${id}/dream`;
+    const suffix = operationId ? `?operation_id=${encodeURIComponent(operationId)}` : action;
+    const res = await fetch(path + suffix, body ? {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source }),
-    });
-    await checkResponse(res);
-}
-
-async function apiDreamStatus(conversationId) {
-    const res = await fetch(`/api/chat/conversations/${conversationId}/dream`);
+        body: JSON.stringify(body),
+    } : {});
     await checkResponse(res);
     return res.json();
 }
@@ -113,7 +116,7 @@ async function apiCountTokens(text) {
 // ── Status helpers ────────────────────────────────────────────────────────────
 
 function statusLabel(status) {
-    return { active: "", full: "Full", training: "Training…", locked: "🔒" }[status] || "";
+    return { active: "", full: "Full", training: "Reserved", locked: "🔒" }[status] || "";
 }
 
 function isEditable(status) {
@@ -156,7 +159,11 @@ async function refreshSidebar() {
 
                 const commit = async () => {
                     const newTitle = input.value.trim() || conv.title;
+                    const generation = dreamGeneration;
                     await apiRenameConversation(conv.id, newTitle);
+                    if (conv.id === activeConversationId && generation === dreamGeneration && dreamBackdrop.style.display === "none") {
+                        requestDream(conv.id, { quiet: true });
+                    }
                     refreshSidebar();
                 };
                 input.addEventListener("blur", commit);
@@ -183,7 +190,7 @@ async function refreshSidebar() {
             const ok = await apiDeleteConversation(conv.id);
             if (ok) {
                 if (activeConversationId === conv.id) {
-                    activeConversationId = null;
+                    selectConversation(null);
                     activeConversationStatus = "active";
                     renderNoConversation();
                 }
@@ -230,9 +237,10 @@ function renderChatPanel(status = "active") {
             </div>
             <div class="conv-status-controls" id="convStatusControls">
                 ${locked ? `<span class="conv-status-badge locked">🔒 Locked</span>` : ""}
-                ${training ? `<span class="conv-status-badge training">Training…</span>` : ""}
+                ${training ? `<span class="conv-status-badge training">Reserved</span>` : ""}
                 ${full && !training ? `<span class="conv-status-badge full">Full</span>` : ""}
-                ${full && !training && !locked ? `<button class="conv-action-btn dream-btn" id="dreamBtn">Commit to memory</button>` : ""}
+                ${full && !training && !locked ? `<button class="conv-action-btn dream-btn" hidden disabled id="dreamBtn">Commit to memory</button>` : ""}
+                <button hidden class="conv-action-btn" id="dreamStatus">Dream status</button>
                 ${(full || status === "active") && !training && !locked ? `<button class="conv-action-btn mark-full-btn" id="markFullBtn">${full ? "Reopen" : "Mark full"}</button>` : ""}
             </div>
         </div>
@@ -243,7 +251,7 @@ function renderChatPanel(status = "active") {
             <button id="sendBtn" ${sendDisabled ? "disabled" : ""}>Send</button>
         </div>` : `
         <div class="input-area input-area-disabled">
-            <span class="input-area-msg">${locked ? "This conversation is locked. It is part of Scout's permanent record." : "Training in progress…"}</span>
+            <span class="input-area-msg">${locked ? "This conversation is locked. It is part of Scout's permanent record." : "Dream reserved — check dream status."}</span>
         </div>`}
     `;
 
@@ -263,9 +271,10 @@ function renderChatPanel(status = "active") {
         });
     }
 
+    document.getElementById("dreamStatus").onclick = () => requestDream(activeConversationId);
     const dreamBtn = document.getElementById("dreamBtn");
     if (dreamBtn) {
-        dreamBtn.addEventListener("click", async () => {
+        dreamBtn.addEventListener("click", () => {
             const source = dreamSource.value;
             const id = activeConversationId;
             if (!source) {
@@ -274,18 +283,7 @@ function renderChatPanel(status = "active") {
             }
             if (!confirm(`Dream from ${source}?\n\nSuccess permanently locks this conversation. Chat will not switch models.`)) return;
             requestError.textContent = "";
-            dreamBtn.disabled = true;
-            try {
-                await apiStartDream(id, source);
-                if (id !== activeConversationId) return;
-                activeConversationStatus = "training";
-                renderChatPanel("training");
-                startDreamPoll(id, source);
-            } catch (err) {
-                requestError.textContent = `Dream request failed: ${err.message}`;
-                dreamBtn.disabled = false;
-                await refreshCheckpoints();
-            }
+            requestDream(id, { body: { source } });
         });
     }
 
@@ -309,24 +307,51 @@ function renderChatPanel(status = "active") {
     sendBtn.addEventListener("click", sendMessage);
 }
 
-function openDreamModal(source) {
-    dreamClose.hidden = true;
-    document.getElementById("dreamSourceInfo").textContent = `Source: ${source || "checking…"}`;
-    document.getElementById("dreamOutcome").textContent = "";
-    document.getElementById("dreamModalPhase").classList.remove("done");
-    document.getElementById("dreamModalBackdrop").style.display = "flex";
-    document.getElementById("dreamModalLog").innerHTML = "";
-    document.getElementById("dreamModalProgressFill").style.width = "0%";
-    document.getElementById("dreamModalPhase").textContent = "starting";
-    document.getElementById("dreamModalElapsed").textContent = "";
+// A navigation, dismissal or newer request (even for the same operation)
+// invalidates all older callbacks, including a poll already in flight.
+function nextDreamGeneration() {
+    clearTimeout(dreamPollTimer);
+    dreamPollTimer = null;
+    return ++dreamGeneration;
 }
 
-dreamClose.addEventListener("click", async () => {
-    document.getElementById("dreamModalBackdrop").style.display = "none";
-    await refreshCheckpoints();
-    // A failed finalization may leave status at training. Don't reopen the same result.
-    await loadConversation(activeConversationId, false);
-});
+function selectConversation(id) {
+    activeConversationId = id;
+    // Keep the existing deep link usable for recovery after a reload.
+    const url = new URL(location.href);
+    if (id) url.searchParams.set("conversation", id);
+    else url.searchParams.delete("conversation");
+    history.replaceState(history.state, "", url);
+    nextDreamGeneration();
+    for (const button of document.querySelectorAll("#dreamBtn, #dreamStatus")) button.disabled = true;
+    dreamBackdrop.style.display = "none";
+}
+
+function setDreamControls(canStart) {
+    const start = document.getElementById("dreamBtn");
+    if (start) {
+        start.hidden = !canStart;
+        start.disabled = !canStart;
+    }
+    const status = document.getElementById("dreamStatus");
+    if (status) status.hidden = canStart;
+}
+
+function clearDreamModal() {
+    dreamPhase.classList.remove("done");
+    dreamPhase.textContent = "Checking…";
+    for (const id of ["dreamIdentity", "dreamSourceInfo", "dreamOutcome", "dreamModalLog", "dreamModalElapsed"]) {
+        document.getElementById(id).textContent = "";
+    }
+    document.getElementById("dreamModalProgressFill").style.width = "0%";
+}
+
+dreamRefresh.onclick = () => requestDream(activeConversationId);
+dreamClose.onclick = () => {
+    refreshCheckpoints();
+    // Re-read the conversation without reopening the result just dismissed.
+    loadConversation(activeConversationId, false);
+};
 
 function dreamLog(text) {
     const log = document.getElementById("dreamModalLog");
@@ -337,78 +362,115 @@ function dreamLog(text) {
     log.scrollTop = log.scrollHeight;
 }
 
-function startDreamPoll(conversationId, source) {
-    stopDreamPoll();
-    openDreamModal(source);
-    let lastPhase = null;
+const dreamDiagnostics = {
+    busy: "Busy. Refresh to check again.",
+    needs_reconciliation: "Interrupted. Reconcile to verify the result without learning again.",
+    retryable: "No effect committed. Retry requires the original source and settings.",
+    blocked: "Blocked. Inspect the conversation and retained evidence manually. Do not restart learning.",
+    idle: "No dream operation found.",
+};
 
-    const poll = async () => {
-        let s;
-        try {
-            s = await apiDreamStatus(conversationId);
-            if (s.phase === "none" && !s.error && !s.outcome) throw new Error("No dream status available");
-        } catch (err) {
-            if (conversationId !== activeConversationId) return;
-            document.getElementById("dreamModalPhase").textContent = "Status unknown";
-            dreamLog(`Error: ${err.message}. Reopen the conversation to check again.`);
-            dreamClose.hidden = false;
-            return;
-        }
-        if (conversationId !== activeConversationId) return;
-        document.getElementById("dreamSourceInfo").textContent = `Source: ${s.source || source}`;
-        const result = [];
+function displayDream(s) {
+    document.getElementById("dreamIdentity").textContent = [
+        s.operation_id && `Operation: ${s.operation_id}`,
+        s.previous_operation_id && `Previous operation: ${s.previous_operation_id}`,
+        s.revision != null && `Revision: ${s.revision}`,
+    ].filter(Boolean).join("\n");
+    document.getElementById("dreamSourceInfo").textContent = s.source ? `Source: ${s.source}` : "";
+    const result = [];
+    const verified = s.commit_status === "verified";
+    if (verified) {
         if (s.outcome === "pending") result.push("Pending — no new model.");
         if (s.outcome === "published") result.push("Published — select explicitly to use.");
         if (s.generation) result.push(`Generation: ${s.generation}`);
         if (s.contribution_id) result.push(`Contribution: ${s.contribution_id}`);
-        document.getElementById("dreamOutcome").textContent = result.join(" ");
-
-        // Update progress bar
-        const fill = document.getElementById("dreamModalProgressFill");
-        if (fill) fill.style.width = `${s.progress}%`;
-
-        // Update phase label
-        const phaseEl = document.getElementById("dreamModalPhase");
-        if (phaseEl) phaseEl.textContent = s.phase;
-
-        // Log phase transitions
-        if (s.phase !== lastPhase) {
-            lastPhase = s.phase;
-            if (s.phase === "sft") {
-                const mode = s.use_lora ? "LoRA adapter" : "direct weights";
-                dreamLog(`SFT pass — ${s.sft_steps} steps [${mode}]`);
-            } else if (s.phase === "dpo") {
-                dreamLog(`DPO pass — ${s.dpo_steps} steps`);
-            } else if (s.phase === "locking") {
-                dreamLog("Saving…");
-            }
+    }
+    if (s.candidate_generation) result.push(`Candidate generation (unverified): ${s.candidate_generation}`);
+    if (s.candidate_contribution_id) result.push(`Candidate contribution (unverified): ${s.candidate_contribution_id}`);
+    document.getElementById("dreamOutcome").textContent = result.join("\n");
+    document.getElementById("dreamModalProgressFill").style.width = `${s.progress ?? 0}%`;
+    if (s.elapsed != null) {
+        const secs = Math.round(s.elapsed);
+        document.getElementById("dreamModalElapsed").textContent = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
+    }
+    if (s.state === "running" && s.running === true && s.completed === false && s.operation_id && !s.error) {
+        const phase = s.phase || "running";
+        if (dreamPhase.textContent !== phase) {
+            if (phase === "sft") dreamLog(`SFT pass — ${s.sft_steps} steps [${s.use_lora ? "LoRA adapter" : "direct weights"}]`);
+            if (phase === "dpo") dreamLog(`DPO pass — ${s.dpo_steps} steps`);
+            if (phase === "locking") dreamLog("Saving…");
         }
-
-        // Update elapsed
-        const elapsedEl = document.getElementById("dreamModalElapsed");
-        if (elapsedEl && s.elapsed != null) {
-            const secs = Math.round(s.elapsed);
-            elapsedEl.textContent = secs < 60 ? `${secs}s` : `${Math.floor(secs/60)}m ${secs%60}s`;
-        }
-
-        if (s.completed || s.error) {
-            if (s.error) {
-                phaseEl.textContent = "Error";
-                dreamLog(`Error: ${s.error}`);
-            } else {
-                phaseEl.classList.add("done");
-                dreamLog("Complete. Conversation locked.");
-            }
-            dreamClose.hidden = false;
-            return;
-        }
-        dreamPollTimer = setTimeout(poll, 2000);
-    };
-    poll();
+        dreamPhase.textContent = phase;
+        return true;
+    }
+    const hasResult = (s.outcome === "published" && s.generation) || (s.outcome === "pending" && s.contribution_id);
+    if (s.state === "completed" && verified && hasResult && s.operation_id &&
+        s.completed === true && s.running === false && !s.error) {
+        dreamPhase.textContent = "Completed";
+        dreamPhase.classList.add("done");
+        dreamLog("Complete. Conversation locked.");
+    } else {
+        dreamPhase.textContent = dreamDiagnostics[s.state] ? s.state.replaceAll("_", " ") : "Status unknown";
+        dreamLog(dreamDiagnostics[s.state] || "Completion not verified. Refresh to check again.");
+        if (s.error) dreamLog(`Error: ${s.error}`);
+    }
+    return false;
 }
 
-function stopDreamPoll() {
-    if (dreamPollTimer) { clearTimeout(dreamPollTimer); dreamPollTimer = null; }
+async function requestDream(id, { action = "", body, operationId, quiet = false, discover = false, diagnostic } = {}) {
+    const generation = nextDreamGeneration();
+    const current = () => id === activeConversationId && generation === dreamGeneration;
+    dreamRetry.hidden = dreamReconcile.hidden = true;
+    dreamRetry.onclick = dreamReconcile.onclick = null;
+    dreamRefresh.disabled = !!body;
+    setDreamControls(false);
+    if (!operationId) clearDreamModal();
+    if (!quiet && !discover) dreamBackdrop.style.display = "flex";
+    if (diagnostic) dreamLog(diagnostic);
+    let s;
+    try {
+        s = await apiDream(id, action, body, operationId);
+        if (!current()) return;
+        if (!s?.state || (operationId && operationId !== s.operation_id) ||
+            (action === "/reconcile" && s.operation_id !== body.operation_id) ||
+            (action === "/retry" && (s.previous_operation_id !== body.operation_id || s.operation_id === body.operation_id)) ||
+            (body && action !== "/reconcile" && (s.status !== "started" || !s.operation_id))) {
+            throw new Error("Unexpected dream operation response");
+        }
+    } catch (err) {
+        if (!current()) return;
+        if (body) {
+            // A missing response is not a failed admission. Discover once; never replay a POST.
+            refreshCheckpoints();
+            return requestDream(id, { diagnostic: `Dream request failed: ${err.message}` });
+        }
+        dreamPhase.textContent = "Status unknown";
+        dreamLog(`Error: ${err.message}. Refresh to check again.`);
+        if (!quiet) dreamBackdrop.style.display = "flex";
+        return;
+    }
+    dreamRefresh.disabled = false;
+    setDreamControls(s.state === "idle" && !s.error);
+    if (quiet || (discover && s.state === "idle" && !s.error)) return;
+    dreamBackdrop.style.display = "flex";
+    if (displayDream(s)) {
+        dreamPollTimer = setTimeout(() => {
+            if (current()) requestDream(id, { operationId: s.operation_id });
+        }, 2000);
+        return;
+    }
+    if (s.completed !== true || s.running !== false || !/^[0-9a-f]{32}$/.test(s.operation_id) ||
+        !Number.isSafeInteger(s.revision) || s.revision < 0) return;
+    const retry = s.state === "retryable" && s.allowed_action === "retry";
+    const reconcile = s.state === "needs_reconciliation" && s.allowed_action === "reconcile";
+    if (!retry && !reconcile) return;
+    const button = retry ? dreamRetry : dreamReconcile;
+    button.hidden = false;
+    button.onclick = () => {
+        if (!current()) return;
+        if (retry && !confirm(`Retry learning from ${s.source}? Success permanently locks this conversation.`)) return;
+        requestDream(id, { action: `/${s.allowed_action}`, body: { operation_id: s.operation_id, revision: s.revision } });
+    };
 }
 
 function openUsernameEditor() {
@@ -598,7 +660,12 @@ function startEditMessage(msgEl) {
         msgEl.classList.remove("editing");
         bubble.textContent = newText;
         if (!isNaN(index) && activeConversationId) {
-            await apiEditMessage(activeConversationId, index, newText);
+            const id = activeConversationId;
+            const generation = dreamGeneration;
+            if (await apiEditMessage(id, index, newText) && generation === dreamGeneration) {
+                // An edit can retire a retryable receipt and allow a fresh start.
+                requestDream(id, { quiet: true });
+            }
         }
     });
 
@@ -676,12 +743,18 @@ function renderMessages(messages, status = "active") {
 }
 
 async function loadConversation(id, resumeDream = true) {
-    activeConversationId = id;
-    stopDreamPoll();
+    selectConversation(id);
+    const generation = dreamGeneration;
     findClose();
 
     const conv = await apiGetConversation(id);
-    if (!conv) return;
+    if (generation !== dreamGeneration || id !== activeConversationId) return;
+    if (!conv) {
+        renderNoConversation();
+        // A retained intent may still explain a missing conversation.
+        if (resumeDream) requestDream(id);
+        return;
+    }
 
     activeConversationStatus = conv.status || "active";
 
@@ -689,10 +762,8 @@ async function loadConversation(id, resumeDream = true) {
     renderMessages(conv.messages, activeConversationStatus);
     refreshSidebar();
 
-    // Resume dream poll if training was in progress when we navigated away
-    if (resumeDream && activeConversationStatus === "training") {
-        startDreamPoll(id);
-    }
+    // A verified rollback restores active/full, and a lost response may already be locked.
+    requestDream(id, { discover: true, quiet: !resumeDream });
 
     if (canSend(activeConversationStatus)) {
         document.getElementById("msgInput").focus();
@@ -1113,7 +1184,7 @@ async function initMemoryMeter() {
 
 document.getElementById("newConvBtn").addEventListener("click", async () => {
     const conv = await apiNewConversation();
-    activeConversationId = conv.id;
+    selectConversation(conv.id);
     activeConversationStatus = "active";
     renderChatPanel("active");
     renderMessages([]);

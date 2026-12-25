@@ -49,10 +49,42 @@ If integrity or consumption checks fail, stop and restore a known-good set.
 Do not edit manifests or delete records to force a merge. No automatic cleanup
 or conversion of legacy adapters occurs.
 
-A failure **after** publication may leave the conversation unfinished. Preserve
-the reported generation or contribution ID, inspect the artifacts and reconcile
-manually. Do not automatically retry or assume no learning occurred. Durable
-recovery from process loss and conversation revision tracking are separate (#29).
+## Interrupted dreams (#29)
+
+**Refresh before taking action.** A lost response does not mean the worker
+failed. Reopening the conversation discovers its current operation. The browser
+never resubmits a dream automatically. A candidate ID is not a committed result.
+Only `state=completed` with verified evidence and a matching conversation lock
+means success. `completed=true` by itself just tells the browser to stop polling.
+
+- **Busy:** wait for the writer and refresh. An empty local registry does not
+  prove that another process stopped.
+- **Reconcile:** verify the existing evidence without learning. After publication,
+  complete any missing receipts and lock only the original revision. Before
+  publication, record a proven abort and restore the previous conversation state.
+  Repeating reconciliation on a verified completed operation is safe.
+- **Retry:** explicitly start a new linked attempt only after proven nonpublication,
+  with the same revision, source bytes and settings. A fresh start cannot bypass
+  this rule. Editing after rollback creates a different revision.
+- **Blocked:** preserve all files and investigate; never reset `training` manually,
+  delete a marker, or guess from the most recent export. Legacy orphaned operations
+  have no trustworthy proof of publication. There is no bulk migration.
+
+`GET /api/chat/conversations/{id}/dream` accepts optional `operation_id`.
+`POST` to its `/reconcile` or `/retry` subpath takes exactly the returned
+`operation_id` and integer `revision`. Refresh after a conflict or lost reply;
+a superseded retry cannot launch another job. Keep the prior and current IDs.
+A 500 requires checking status and storage, not blindly repeating the action.
+
+The store serializes changes and reserves a content digest and revision. Active
+sends exclude dream admission. Keep the conversation JSON, hidden `.dream-intents`
+records, pending contributions, stages and published generations together and
+private. The journal stores digests and operational evidence, not another copy
+of the transcript. Do not prune these records; they can grow over time. A
+verified no-replace rename is the effect boundary. The guarantee is at most one
+committed effect per admitted revision, not one computation. Recovery targets
+process crashes on supported local Linux storage with cooperating writers, not
+power loss, external changes, moved roots or destroyed evidence.
 
 ## Files and identity
 

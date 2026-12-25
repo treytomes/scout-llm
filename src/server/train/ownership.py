@@ -36,11 +36,12 @@ if hasattr(os, 'register_at_fork'):
 class Writer:
     """One reservation. Transfer the object, not just its path, to a worker."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, create=True):
         if sys.platform != 'linux':
             raise RuntimeError('Training writers require Linux directory locking')
         self.directory = Path(directory).resolve()
-        self.directory.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.directory.mkdir(parents=True, exist_ok=True)
         self._pid = os.getpid()
         self._in_use = False
         with _guard:

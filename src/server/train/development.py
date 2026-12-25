@@ -100,6 +100,7 @@ class Development:
     """Own both roots from source admission until the application finishes cleanup."""
 
     def __init__(self, source='latest.pt'):
+        self.journal = None
         self.source = source
         self.outcome = self.generation = self.contribution_id = None
         self._locks = ExitStack()
@@ -162,10 +163,15 @@ class Development:
         elif self.kind == 'frozen':
             self.rank, self.alpha = config.LORA_RANK, config.LORA_ALPHA
 
+    def _stage(self, destination, kind, contributions):
+        if self.journal is None:  # standalone freeze, no conversation transaction
+            return fresh_stage(destination)
+        return self.journal.stage(destination, kind, contributions)
+
     def _publish(self, kind, contributions=None):
         self._check()
         generation = _new_id()
-        with fresh_stage(self.root/generation) as stage:
+        with self._stage(self.root/generation, kind, contributions or []) as stage:
             codec.write_bundle(stage, self.model, self.tokenizer, generation=generation, kind=kind,
                                parent=self.parent, origin=self.origin, contributions=contributions)
             codec.verify_stage(stage, self.tokenizer, expected_generation=generation)
@@ -219,7 +225,7 @@ class Development:
         if len(records) >= threshold:
             entries = adapters.finish(self.model, records, decay=config.LORA_BASE_DECAY)
             return self._publish('lora', entries)
-        with fresh_stage(folder/key) as stage:
+        with self._stage(folder/key, 'pending', [dict(id=key, token_weight=weight)]) as stage:
             torch.save(current['state'], stage/'state.pt')
             meta = dict(id=key, token_weight=weight, parent=self.parent, rank=self.rank,
                         alpha=self.alpha, sha256=_hash(stage/'state.pt'))
