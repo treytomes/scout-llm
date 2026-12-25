@@ -1,12 +1,12 @@
 # routes/memory_search.py
 
-import json
+import threading
 import logging
-from typing import Optional
+from chat import conversation_store as store
 
 import numpy as np
 from fastapi import APIRouter
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 import config
@@ -16,151 +16,126 @@ logger = logging.getLogger(config.LOGGER_NAME)
 api_router = APIRouter(prefix="/api/memory-search")
 view_router = APIRouter(prefix="/memory-search")
 
-# Module-level index — built once per server start, rebuilt on demand.
-_index: Optional[dict] = None
+# One snapshot owns both the fitted encoder and its vectors. Builds are serialized
+# locally; the store lock is released before CPU work or model initialization.
+_index = None
+_index_lock = threading.RLock()
+DETAIL = 'Memory retrieval unavailable. Retry or rebuild the index.'
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Embedding backend — uses sentence-transformers if available, falls back to
-# TF-IDF cosine similarity so the page works without GPU deps.
-# ──────────────────────────────────────────────────────────────────────────────
+class RetrievalUnavailable(RuntimeError):
+    pass
 
-def _get_embedder():
-    try:
-        from sentence_transformers import SentenceTransformer
-        model = SentenceTransformer("all-MiniLM-L6-v2")
-        def embed(texts: list[str]) -> np.ndarray:
-            return model.encode(texts, normalize_embeddings=True)
-        return embed, "sentence-transformers/all-MiniLM-L6-v2"
-    except ImportError:
-        pass
 
+def fit_tfidf(texts):
     from sklearn.feature_extraction.text import TfidfVectorizer
 
-    _vectorizer = TfidfVectorizer(max_features=8192, sublinear_tf=True)
-    _fitted = False
-
-    def embed_tfidf(texts: list[str]) -> np.ndarray:
-        nonlocal _fitted
-        if not _fitted:
-            mat = _vectorizer.fit_transform(texts)
-            _fitted = True
-        else:
-            mat = _vectorizer.transform(texts)
-        arr = mat.toarray().astype(np.float32)
-        norms = np.linalg.norm(arr, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        return arr / norms
-
-    return embed_tfidf, "tfidf-fallback"
+    if not texts:
+        return None
+    encoder = TfidfVectorizer(max_features=8192, sublinear_tf=True, norm='l2', dtype=np.float32)
+    try:
+        encoder.fit(texts)
+    except ValueError as exc:
+        if 'empty vocabulary' in str(exc):
+            return None
+        raise
+    return lambda batch: encoder.transform(batch).toarray()
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Index construction
-# ──────────────────────────────────────────────────────────────────────────────
+def _get_embedder(texts):
+    try:
+        from sentence_transformers import SentenceTransformer
+        model = SentenceTransformer('all-MiniLM-L6-v2', local_files_only=True)
+    except Exception:
+        return fit_tfidf(texts), 'tfidf', 'tfidf-fallback'
 
-def _load_locked_conversations() -> list[dict]:
-    conv_dir = config.DATA_PATH / "conversations"
-    if not conv_dir.exists():
-        return []
-    convs = []
-    for path in sorted(conv_dir.glob("*.json")):
-        try:
-            with open(path) as f:
-                c = json.load(f)
-            if c.get("status") == "locked":
-                convs.append(c)
-        except Exception:
-            pass
-    return convs
+    def embed(batch):
+        return model.encode(batch, normalize_embeddings=True)
+    return embed, 'minilm', 'sentence-transformers/all-MiniLM-L6-v2'
 
 
-def _build_index() -> dict:
-    embed, model_name = _get_embedder()
-    convs = _load_locked_conversations()
-
-    # ── Turn-pair index ──────────────────────────────────────────────────────
-    # One record per assistant turn, paired with the preceding user turn.
-    turn_records = []
-    for conv in convs:
-        messages = conv.get("messages", [])
-        title = conv.get("title", "")
-        conv_id = conv.get("id", "")
-
-        for i, msg in enumerate(messages):
-            if msg["role"] != "assistant":
+def _snapshot():
+    locked = []
+    identity = []
+    with store.transaction():
+        for path in sorted(store.CONVERSATIONS_DIR.iterdir()):
+            if path.suffix != '.json':
                 continue
+            conv = store.get_conversation(path.stem)
+            if not conv or conv.get('id') != path.stem:
+                raise ValueError('Invalid conversation record')
+            if conv.get('status', 'active') != 'locked':
+                continue
+            if 'dream' in conv and conv['dream'].get('state') != 'completed':
+                continue
+            revision = conv.get('revision', 0)
+            if type(revision) is not int or revision < 0:
+                raise ValueError('Invalid conversation revision')
+            identity.append((conv['id'], revision, store.revision_digest(conv)))
+            locked.append(conv)
+    return tuple(identity), locked
 
-            prior_msg = messages[i - 1] if i > 0 else None
-            prior = prior_msg["content"] if prior_msg else ""
-            user_name = (prior_msg.get("user_name") or config.USER_NAME) if prior_msg else config.USER_NAME
-            content = msg["content"]
-            pair_text = f"{prior}\n{content}".strip() if prior else content
 
-            turn_records.append({
-                "conv_id": conv_id,
-                "conv_title": title,
-                "turn_index": i,        # index of the assistant turn in messages[]
-                "user_name": user_name,
-                "user_turn": prior,
-                "assistant_turn": content,
-                "pair_text": pair_text,
-            })
+def _vectors(embed, texts):
+    values = np.asarray(embed(texts), dtype=np.float32)
+    if (values.ndim != 2 or values.shape[0] != len(texts) or not values.shape[1]
+            or not np.isfinite(values).all()):
+        raise ValueError('Invalid embedding matrix')
+    return values
 
-    # ── Conversation-level index ─────────────────────────────────────────────
-    # One record per conversation: concatenated assistant turns as the search
-    # text, plus the full messages list for window extraction.
-    conv_records = []
+
+def _build_index(identity, convs):
+    turns, conversations = [], []
     for conv in convs:
-        messages = conv.get("messages", [])
-        asst_text = " ".join(
-            m["content"] for m in messages if m["role"] == "assistant"
-        )
-        conv_records.append({
-            "conv_id": conv.get("id", ""),
-            "conv_title": conv.get("title", ""),
-            "messages": messages,
-            "asst_text": asst_text,
-        })
-
-    if not turn_records:
-        return {
-            "turn_records": [],
-            "turn_embeddings": None,
-            "conv_records": [],
-            "conv_embeddings": None,
-            "model": model_name,
-            "conv_count": 0,
-        }
-
-    turn_embeddings = embed([r["pair_text"] for r in turn_records])
-    conv_embeddings = embed([r["asst_text"] for r in conv_records])
-
-    logger.info(
-        f"Memory index built: {len(turn_records)} turn-pairs, "
-        f"{len(conv_records)} conversations ({model_name})"
-    )
-
-    return {
-        "turn_records": turn_records,
-        "turn_embeddings": turn_embeddings,
-        "conv_records": conv_records,
-        "conv_embeddings": conv_embeddings,
-        "model": model_name,
-        "conv_count": len(conv_records),
-    }
+        messages = conv['messages']
+        answers = []
+        for i, msg in enumerate(messages):
+            if msg['role'] != 'assistant' or not msg['content'].strip():
+                continue
+            answers.append(msg['content'])
+            prior = messages[i - 1] if i else {}
+            question = prior.get('content', '')
+            turns.append(dict(conv_id=conv['id'], conv_title=conv['title'], turn_index=i,
+                              user_name=prior.get('user_name') or config.USER_NAME,
+                              user_turn=question, assistant_turn=msg['content'],
+                              pair_text=f"{question}\n{msg['content']}".strip()))
+        if answers:
+            conversations.append(dict(conv_id=conv['id'], conv_title=conv['title'],
+                                      messages=messages, asst_text=' '.join(answers)))
+    empty = dict(identity=identity, state='empty', backend=None, model=None, turn_records=[],
+                 conv_records=[], conv_count=0, conv_embeddings=None, turn_embeddings=None, embed=None)
+    if not turns:
+        return empty
+    texts = [row['pair_text'] for row in turns]
+    embed, backend, model = _get_embedder(texts)
+    if embed is None:
+        return empty
+    turn_vectors = _vectors(embed, texts)
+    conv_vectors = _vectors(embed, [row['asst_text'] for row in conversations])
+    if turn_vectors.shape[1] != conv_vectors.shape[1]:
+        raise ValueError('Inconsistent embedding dimensions')
+    return dict(identity=identity, state='ready', backend=backend, model=model, embed=embed,
+                turn_records=turns, conv_records=conversations, conv_count=len(conversations),
+                turn_embeddings=turn_vectors, conv_embeddings=conv_vectors)
 
 
-def _get_index() -> dict:
+def _get_index(*, force=False):
     global _index
-    if _index is None:
-        _index = _build_index()
-    return _index
+    with _index_lock:
+        try:
+            for _ in range(2):
+                identity, convs = _snapshot()
+                if not force and _index is not None and _index['identity'] == identity:
+                    return _index
+                candidate = _build_index(identity, convs)
+                if _snapshot()[0] == identity:
+                    _index = candidate
+                    return candidate
+        except Exception:
+            logger.warning('Memory snapshot unavailable; refusing stale results')
+        _index = None
+        raise RetrievalUnavailable(DETAIL)
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Window extraction
-# ──────────────────────────────────────────────────────────────────────────────
 
 def _extract_window(messages: list[dict], anchor_index: int, radius: int) -> list[dict]:
     """
@@ -189,19 +164,22 @@ def _extract_window(messages: list[dict], anchor_index: int, radius: int) -> lis
 # Two-stage search
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _two_stage_search(query: str, top_k: int = 5) -> list[dict]:
-    """
-    Stage 1: rank conversations by cosine similarity of concatenated assistant turns.
-    Stage 2: within each top conversation, find the best-scoring turn-pair and
-             extract a window of turns around it.
-    Returns up to top_k results, each with a window of turns.
-    """
-    idx = _get_index()
-    if not idx["conv_records"] or idx["conv_embeddings"] is None:
+def _two_stage_search(query: str, top_k: int = 5, *, index=None) -> list[dict]:
+    global _index
+    idx = _get_index() if index is None else index
+    if not query.strip() or idx['state'] == 'empty':
         return []
-
-    embed, _ = _get_embedder()
-    q_vec = embed([query])[0]
+    try:
+        q_vec = _vectors(idx['embed'], [query])[0]
+        if len(q_vec) != idx['conv_embeddings'].shape[1]:
+            raise ValueError('Inconsistent query dimensions')
+    except Exception:
+        with _index_lock:
+            if _index is idx:
+                _index = None
+        raise RetrievalUnavailable(DETAIL) from None
+    if not q_vec.any():
+        return []
 
     # Stage 1 — conversation ranking
     conv_sims = idx["conv_embeddings"] @ q_vec
@@ -263,28 +241,35 @@ def index():
     return FileResponse(config.WEB_DIR / "memory_search.html")
 
 
+def _unavailable():
+    return JSONResponse(status_code=503, content=dict(state='unavailable', backend=None,
+                                                      model=None, detail=DETAIL))
+
+
+def _status(force):
+    try:
+        idx = _get_index(force=force)
+    except RetrievalUnavailable:
+        return _unavailable()
+    return dict(state=idx['state'], backend=idx['backend'], model=idx['model'],
+                turn_pairs=len(idx['turn_records']), conversations=idx['conv_count'])
+
+
 @api_router.get("/status")
 def index_status():
-    idx = _get_index()
-    return {
-        "turn_pairs": len(idx["turn_records"]),
-        "conversations": idx["conv_count"],
-        "model": idx["model"],
-    }
+    return _status(False)
 
 
 @api_router.post("/rebuild")
 def rebuild_index():
-    global _index
-    _index = _build_index()
-    return {
-        "turn_pairs": len(_index["turn_records"]),
-        "conversations": _index["conv_count"],
-        "model": _index["model"],
-    }
+    return _status(True)
 
 
 @api_router.post("/search")
 def search(req: SearchRequest):
-    results = _two_stage_search(req.query, top_k=max(1, min(req.top_k, 10)))
-    return {"results": results, "query": req.query}
+    try:
+        idx = _get_index()
+        results = _two_stage_search(req.query, top_k=max(1, min(req.top_k, 10)), index=idx)
+    except RetrievalUnavailable:
+        return _unavailable()
+    return dict(results=results, query=req.query, state=idx['state'], backend=idx['backend'])

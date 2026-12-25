@@ -157,12 +157,13 @@
 <body>
     <h1>Memory Search</h1>
 
-    <div class="index-status" id="indexStatus">Loading index…</div>
+    <div class="index-status" id="indexStatus" role="status">Loading index…</div>
 
     <div class="controls">
         <textarea id="queryInput" placeholder="Enter a prompt or phrase to search Scout's locked conversations…"></textarea>
         <div class="controls-right">
             <button id="searchBtn">Search</button>
+            <button id="retryBtn" hidden>Retry</button>
             <button id="rebuildBtn" style="opacity:0.6">Rebuild index</button>
             <div class="top-k-row">
                 <label for="topK">Top</label>
@@ -187,51 +188,57 @@
         const resultsEl  = document.getElementById("results");
         const headerEl   = document.getElementById("resultsHeader");
 
-        async function loadStatus() {
-            try {
-                const r = await fetch("/api/memory-search/status");
-                const d = await r.json();
-                statusEl.innerHTML =
-                    `Index: <span>${d.turn_pairs}</span> turn-pairs from ` +
-                    `<span>${d.conversations}</span> locked conversations — ` +
-                    `<span>${d.model}</span>`;
-            } catch (e) {
-                statusEl.textContent = "Could not load index status.";
-            }
-        }
+        const retryBtn = document.getElementById("retryBtn");
+        let sequence = 0;
 
-        async function runSearch() {
+        async function readIndex(action) {
             const query = queryInput.value.trim();
-            if (!query) return;
-
-            searchBtn.disabled = true;
-            searchBtn.textContent = "Searching…";
-            resultsEl.innerHTML = "";
+            const searching = action === "search";
+            if (searching && !query) return;
+            const request = ++sequence;
+            resultsEl.replaceChildren();
             headerEl.style.display = "none";
-
+            retryBtn.hidden = true;
+            searchBtn.disabled = rebuildBtn.disabled = action !== "status";
+            statusEl.textContent = { status: "Loading index…", rebuild: "Rebuilding…", search: "Searching…" }[action];
             try {
-                const r = await fetch("/api/memory-search/search", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        query,
-                        top_k: parseInt(topKInput.value) || 8
-                    })
-                });
-                const d = await r.json();
-                renderResults(d.results, query);
-            } catch (e) {
-                resultsEl.innerHTML = `<div class="error-msg">Search failed: ${e.message}</div>`;
+                const options = action === "status" ? {} : { method: "POST" };
+                if (searching) {
+                    options.headers = { "Content-Type": "application/json" };
+                    options.body = JSON.stringify({ query, top_k: parseInt(topKInput.value) || 8 });
+                }
+                const response = await fetch(`/api/memory-search/${action}`, options);
+                if (!response.ok) throw new Error("Index unavailable");
+                const data = await response.json();
+                if (request !== sequence) return;
+                if (data.state === "empty") {
+                    statusEl.textContent = "Index empty. No usable locked conversations.";
+                    return;
+                }
+                const backend = { minilm: "MiniLM", tfidf: "TF-IDF fallback" }[data.backend];
+                if (data.state !== "ready" || !backend) throw new Error("Invalid index status");
+                statusEl.textContent = `Index ready — ${backend}`;
+                if (searching) {
+                    renderResults(data.results, query);
+                } else {
+                    statusEl.textContent += ` (${data.model}): ${data.turn_pairs} turn-pairs from ${data.conversations} locked conversations`;
+                }
+            } catch {
+                if (request !== sequence) return;
+                resultsEl.replaceChildren();
+                headerEl.style.display = "none";
+                statusEl.textContent = "Memory retrieval unavailable. Retry or rebuild the index.";
+                retryBtn.hidden = false;
+                retryBtn.onclick = () => readIndex(action);
             } finally {
-                searchBtn.disabled = false;
-                searchBtn.textContent = "Search";
+                if (request === sequence) searchBtn.disabled = rebuildBtn.disabled = false;
             }
         }
 
         function renderResults(results, query) {
             if (!results || results.length === 0) {
                 headerEl.style.display = "none";
-                resultsEl.innerHTML = `<div class="empty-state">No results.</div>`;
+                resultsEl.innerHTML = `<div class="empty-state">No matches.</div>`;
                 return;
             }
 
@@ -272,25 +279,13 @@
             return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
         }
 
-        rebuildBtn.addEventListener("click", async () => {
-            rebuildBtn.disabled = true;
-            rebuildBtn.textContent = "Rebuilding…";
-            try {
-                const r = await fetch("/api/memory-search/rebuild", { method: "POST" });
-                await r.json();
-                await loadStatus();
-            } finally {
-                rebuildBtn.disabled = false;
-                rebuildBtn.textContent = "Rebuild index";
-            }
-        });
-
-        searchBtn.addEventListener("click", runSearch);
+        rebuildBtn.addEventListener("click", () => readIndex("rebuild"));
+        searchBtn.addEventListener("click", () => readIndex("search"));
         queryInput.addEventListener("keydown", e => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) runSearch();
+            if (!searchBtn.disabled && e.key === "Enter" && (e.metaKey || e.ctrlKey)) readIndex("search");
         });
 
-        loadStatus();
+        readIndex("status");
     </script>
 </body>
 </html>

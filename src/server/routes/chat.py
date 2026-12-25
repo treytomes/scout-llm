@@ -167,7 +167,7 @@ def _active_modules_to_skip(model, active_modules: list[int] | None) -> set[int]
 
 def _stream_response(conversation_id: str, prompt: str, model, tokenizer, checkpoint_filename: str = "latest.pt",
                      generation: GenerationParams = None, active_modules: list[int] = None,
-                     generation_log: dict = None, user_name: str = "Trey", memory: dict = None):
+                     generation_log: dict = None, user_name: str = "Trey", memory: dict = None, retrieval_warning=False):
     """Generator that streams tokens via SSE and persists the full response."""
     from cli_repl import stream_generate
 
@@ -184,6 +184,10 @@ def _stream_response(conversation_id: str, prompt: str, model, tokenizer, checkp
 
     # Resolve active_modules to actual list for logging (default = all modules)
     resolved_active = active_modules if active_modules is not None else list(range(len(model.expert_modules)))
+
+    if retrieval_warning:
+        warning = 'Memory retrieval unavailable. Continuing without recalled context.'
+        yield 'data: ' + json.dumps({'retrieval_warning': warning}) + '\n\n'
 
     # Emit memory event before streaming so UI can render the recollection first
     if memory:
@@ -356,7 +360,10 @@ def delete_conversation_endpoint(conversation_id: str):
     return {"status": "ok"}
 
 
-def _retrieve_memory(messages: list[dict]) -> dict | None:
+_UNAVAILABLE = object()
+
+
+def _retrieve_memory(messages: list[dict]):
     """
     Run two-stage memory search against the full conversation.
     Returns the best anchor if it clears the score thresholds, else None.
@@ -375,8 +382,8 @@ def _retrieve_memory(messages: list[dict]) -> dict | None:
             return None
         return best
     except Exception:
-        logger.exception("Memory retrieval failed — continuing without augmentation")
-        return None
+        logger.warning("Memory retrieval unavailable; continuing without augmentation")
+        return _UNAVAILABLE
 
 
 class _SendBody:
@@ -473,6 +480,9 @@ def _prepare_send(conversation_id: str, req: ChatMessageRequest):
         for m in conv["messages"] if m.get("injected_memory")
     }
     memory = _retrieve_memory(conv["messages"])
+    retrieval_warning = memory is _UNAVAILABLE
+    if retrieval_warning:
+        memory = None
     if memory and (memory["conv_id"], memory["anchor_turn_index"]) in already_injected:
         memory = None  # suppress re-injection of same anchor turn
 
@@ -492,7 +502,7 @@ def _prepare_send(conversation_id: str, req: ChatMessageRequest):
             conversation_id, prompt, model, tokenizer, checkpoint_filename,
             req.generation, active_modules, generation_log,
             req.user_name or "Trey",
-            memory=memory,
+            memory=memory, retrieval_warning=retrieval_warning,
         ),
         media_type="text/event-stream",
         headers={

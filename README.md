@@ -110,6 +110,34 @@ on a separate working copy. This discards training progress and starts a new
 schedule at zero; it neither repairs history nor makes legacy weights eligible
 for transition. Correct counts do not restore shuffled sample order or RNG state.
 
+## Chat and offline memory search
+
+Each conversation can have one outstanding send. Switching conversations does
+not redirect or replay that request. Returning while it is in progress shows a
+pending state; refresh the conversation if its final reload fails.
+
+Web chat checks mutable checkpoint bytes and the applicable frozen Module 1
+base adapter on selection. A stream keeps the model it started with. An
+unreadable or incomplete new revision is refused rather than silently serving
+the old one. Restore a complete known-good checkpoint and matching adapter,
+then retry. CLI compatibility and explicit export selection remain separate.
+
+Memory Search and chat check the locked conversation records before reuse.
+Publication alone does not add a memory; finalizing the conversation lock does.
+Each process refreshes its own index when those records change. A manual rebuild
+forces a fresh backend selection. Indexing and checkpoint hashing cost local I/O.
+
+Install the declared runtime requirements in your environment (or the test
+requirements for offline tests). The optional sentence-transformers MiniLM
+backend uses only locally available weights; no model download is required.
+Otherwise the included scikit-learn dependency provides TF-IDF lexical search.
+It fits the indexed turn pairs once and uses that vocabulary for conversation
+ranking and queries. Lexical overlap and semantic similarity are different;
+the existing chat thresholds are unchanged. Blank and unknown lexical queries
+return no matches. An empty index is not an error. If retrieval is unavailable,
+chat continues without recalled context and shows a warning. Check the local
+store and dependencies, then retry or rebuild from Memory Search.
+
 ## .NET port
 
 The [TorchSharp branch](https://github.com/treytomes/scout-llm/tree/feature/dotnet) preserves both C# projects (`Scout` and `ScoutV0`), their guide, and the Python checkpoint and comparison tools.

@@ -3,8 +3,21 @@ import { insertNav } from "./nav.js";
 insertNav();
 
 let activeConversationId = null;
-let activeConversationStatus = "active";
-let isStreaming = false;
+let activeConversationStatus = null;
+// Dream polls can supersede one another without changing the chat selection.
+let selectionGeneration = 0;
+let sidebarSequence = 0;
+let checkpointSequence = 0;
+let countSequence = 0;
+const pendingSends = new Map();
+const chatNotice = document.getElementById("chatNotice");
+
+function captureView() {
+    const id = activeConversationId;
+    const generation = selectionGeneration;
+    return { id, generation, current: () => id === activeConversationId && generation === selectionGeneration };
+}
+
 const checkpointSelect = document.getElementById("checkpointSelect");
 const dreamSource = document.getElementById("dreamSource");
 const requestError = document.getElementById("requestError");
@@ -24,23 +37,25 @@ const dreamPhase = document.getElementById("dreamModalPhase");
 
 async function apiListConversations() {
     const res = await fetch("/api/chat/conversations");
+    await checkResponse(res);
     return res.json();
 }
 
 async function apiNewConversation() {
     const res = await fetch("/api/chat/conversations", { method: "POST" });
+    await checkResponse(res);
     return res.json();
 }
 
 async function apiGetConversation(id) {
     const res = await fetch(`/api/chat/conversations/${id}`);
-    if (!res.ok) return null;
+    await checkResponse(res);
     return res.json();
 }
 
 async function apiDeleteConversation(id) {
     const res = await fetch(`/api/chat/conversations/${id}`, { method: "DELETE" });
-    return res.ok;
+    await checkResponse(res);
 }
 
 async function checkResponse(res) {
@@ -61,11 +76,12 @@ async function apiGenerationDefaults() {
 }
 
 async function apiRenameConversation(id, title) {
-    await fetch(`/api/chat/conversations/${id}`, {
+    const res = await fetch(`/api/chat/conversations/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title }),
     });
+    await checkResponse(res);
 }
 
 async function apiEditMessage(conversationId, messageIndex, content) {
@@ -74,7 +90,7 @@ async function apiEditMessage(conversationId, messageIndex, content) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content }),
     });
-    return res.ok;
+    await checkResponse(res);
 }
 
 async function apiSetStatus(conversationId, status) {
@@ -83,7 +99,7 @@ async function apiSetStatus(conversationId, status) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status }),
     });
-    return res.ok;
+    await checkResponse(res);
 }
 
 async function apiDream(id, action, body, operationId) {
@@ -130,7 +146,17 @@ function canSend(status) {
 // ── Sidebar ──────────────────────────────────────────────────────────────────
 
 async function refreshSidebar() {
-    const convs = await apiListConversations();
+    const view = captureView();
+    const sequence = ++sidebarSequence;
+    const current = () => view.current() && sequence === sidebarSequence;
+    let convs;
+    try {
+        convs = await apiListConversations();
+    } catch {
+        if (current()) requestError.textContent = "Cannot list conversations. Reload to retry.";
+        return;
+    }
+    if (!current()) return;
     const list = document.getElementById("convList");
     list.innerHTML = "";
 
@@ -159,9 +185,17 @@ async function refreshSidebar() {
 
                 const commit = async () => {
                     const newTitle = input.value.trim() || conv.title;
-                    const generation = dreamGeneration;
-                    await apiRenameConversation(conv.id, newTitle);
-                    if (conv.id === activeConversationId && generation === dreamGeneration && dreamBackdrop.style.display === "none") {
+                    const owner = captureView();
+                    input.replaceWith(title);
+                    if (newTitle === conv.title) return;
+                    try {
+                        await apiRenameConversation(conv.id, newTitle);
+                    } catch {
+                        if (owner.current()) requestError.textContent = "Rename failed. Reload to check the title.";
+                        return;
+                    }
+                    if (!owner.current()) return;
+                    if (conv.id === owner.id && dreamBackdrop.style.display === "none") {
                         requestDream(conv.id, { quiet: true });
                     }
                     refreshSidebar();
@@ -187,15 +221,16 @@ async function refreshSidebar() {
         del.addEventListener("click", async (e) => {
             e.stopPropagation();
             if (status === "locked") return;
-            const ok = await apiDeleteConversation(conv.id);
-            if (ok) {
-                if (activeConversationId === conv.id) {
-                    selectConversation(null);
-                    activeConversationStatus = "active";
-                    renderNoConversation();
-                }
-                refreshSidebar();
+            const owner = captureView();
+            try {
+                await apiDeleteConversation(conv.id);
+            } catch {
+                if (owner.current()) requestError.textContent = "Delete failed. Reload to check the conversation.";
+                return;
             }
+            if (!owner.current()) return;
+            if (owner.id === conv.id) selectConversation(null);
+            refreshSidebar();
         });
 
         item.appendChild(title);
@@ -218,6 +253,7 @@ function renderNoConversation() {
 }
 
 function renderChatPanel(status = "active") {
+    const view = captureView();
     const panel = document.getElementById("chatPanel");
     const locked = status === "locked";
     const training = status === "training";
@@ -261,22 +297,18 @@ function renderChatPanel(status = "active") {
 
     const markFullBtn = document.getElementById("markFullBtn");
     if (markFullBtn) {
-        markFullBtn.addEventListener("click", async () => {
-            const newStatus = status === "full" ? "active" : "full";
-            const ok = await apiSetStatus(activeConversationId, newStatus);
-            if (ok) {
-                activeConversationStatus = newStatus;
-                await loadConversation(activeConversationId);
-            }
+        markFullBtn.addEventListener("click", () => {
+            changeStatus(view, status === "full" ? "active" : "full");
         });
     }
 
-    document.getElementById("dreamStatus").onclick = () => requestDream(activeConversationId);
+    document.getElementById("dreamStatus").onclick = () => view.current() && requestDream(view.id);
     const dreamBtn = document.getElementById("dreamBtn");
     if (dreamBtn) {
         dreamBtn.addEventListener("click", () => {
+            if (!view.current()) return;
             const source = dreamSource.value;
-            const id = activeConversationId;
+            const id = view.id;
             if (!source) {
                 requestError.textContent = "Select a dream source first.";
                 return;
@@ -300,11 +332,11 @@ function renderChatPanel(status = "active") {
     input.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
-            sendMessage();
+            sendMessage(view);
         }
     });
 
-    sendBtn.addEventListener("click", sendMessage);
+    sendBtn.addEventListener("click", () => sendMessage(view));
 }
 
 // A navigation, dismissal or newer request (even for the same operation)
@@ -316,14 +348,20 @@ function nextDreamGeneration() {
 }
 
 function selectConversation(id) {
+    selectionGeneration++;
+    document.getElementById("refreshCheckpoints").disabled = false;
     activeConversationId = id;
+    activeConversationStatus = null;
+    findClose();
+    renderNoConversation();
+    requestError.textContent = "";
+    chatNotice.textContent = pendingSends.has(id) ? "Reply pending…" : "";
     // Keep the existing deep link usable for recovery after a reload.
     const url = new URL(location.href);
     if (id) url.searchParams.set("conversation", id);
     else url.searchParams.delete("conversation");
     history.replaceState(history.state, "", url);
     nextDreamGeneration();
-    for (const button of document.querySelectorAll("#dreamBtn, #dreamStatus")) button.disabled = true;
     dreamBackdrop.style.display = "none";
 }
 
@@ -348,9 +386,9 @@ function clearDreamModal() {
 
 dreamRefresh.onclick = () => requestDream(activeConversationId);
 dreamClose.onclick = () => {
-    refreshCheckpoints();
     // Re-read the conversation without reopening the result just dismissed.
     loadConversation(activeConversationId, false);
+    refreshCheckpoints();
 };
 
 function dreamLog(text) {
@@ -594,7 +632,7 @@ function appendMessage(role, content, streaming = false, timestamp = null, messa
     meta.appendChild(speaker);
     meta.appendChild(ts);
 
-    if (isEditable(activeConversationStatus)) {
+    if (messageIndex !== null && isEditable(activeConversationStatus)) {
         const editBtn = document.createElement("button");
         editBtn.className = "message-edit-btn";
         editBtn.textContent = "Edit";
@@ -615,6 +653,8 @@ function appendMessage(role, content, streaming = false, timestamp = null, messa
 }
 
 function startEditMessage(msgEl) {
+    const view = captureView();
+    if (!msgEl.isConnected) return;
     const bubble = msgEl.querySelector(".message-bubble");
     if (!bubble || bubble.querySelector("textarea")) return;
 
@@ -654,19 +694,10 @@ function startEditMessage(msgEl) {
 
     cancelBtn.addEventListener("click", cancel);
 
-    saveBtn.addEventListener("click", async () => {
+    saveBtn.addEventListener("click", () => {
         const newText = textarea.value.trim();
-        if (!newText) return;
-        msgEl.classList.remove("editing");
-        bubble.textContent = newText;
-        if (!isNaN(index) && activeConversationId) {
-            const id = activeConversationId;
-            const generation = dreamGeneration;
-            if (await apiEditMessage(id, index, newText) && generation === dreamGeneration) {
-                // An edit can retire a retryable receipt and allow a fresh start.
-                requestDream(id, { quiet: true });
-            }
-        }
+        if (!newText || !view.current() || !msgEl.isConnected) return;
+        mutateTranscript(view, () => apiEditMessage(view.id, index, newText), "Edit");
     });
 
     textarea.addEventListener("keydown", (e) => {
@@ -674,9 +705,41 @@ function startEditMessage(msgEl) {
     });
 }
 
+function setBusy(busy) {
+    for (const control of document.querySelectorAll(
+        "#msgInput, #sendBtn, #markFullBtn, .message-edit-btn, .message-edit-save, .message-edit-cancel"
+    )) {
+        const composer = control.id === "msgInput" || control.id === "sendBtn";
+        control.disabled = busy || (composer && !canSend(activeConversationStatus));
+    }
+}
+
+async function mutateTranscript(view, mutate, label) {
+    if (!view.current() || !isEditable(activeConversationStatus) || pendingSends.has(view.id)) return;
+    countSequence++;
+    setBusy(true);
+    requestError.textContent = "";
+    try {
+        await mutate();
+    } catch {
+        if (!view.current()) return;
+        setBusy(false);
+        requestError.textContent = `${label} failed. Reload to check the conversation or retry.`;
+        return;
+    }
+    if (view.current()) loadConversation(view.id);
+}
+
+function changeStatus(view, status) {
+    mutateTranscript(view, () => apiSetStatus(view.id, status), "Status update");
+}
+
 const BLOCK_SIZE = 1024;
 
 async function updateTokenBar(messages) {
+    const view = captureView();
+    const sequence = ++countSequence;
+    if (pendingSends.has(view.id)) return;
     const bar = document.getElementById("tokenBar");
     const fill = document.getElementById("tokenBarFill");
     const count = document.getElementById("tokenBarCount");
@@ -695,7 +758,9 @@ async function updateTokenBar(messages) {
     const promptText = promptParts.join("\n\n");
 
     const tokenCount = await apiCountTokens(promptText);
+    if (!view.current() || sequence !== countSequence) return;
     if (tokenCount === null) {
+        requestError.textContent ||= "Token count unavailable. Reload to retry.";
         if (bar) bar.style.display = "none";
         return;
     }
@@ -708,16 +773,8 @@ async function updateTokenBar(messages) {
     count.textContent = `${tokenCount.toLocaleString()} / ${BLOCK_SIZE.toLocaleString()} tokens`;
 
     // Auto-mark full when context hits 100%
-    if (
-        pct >= 1.0 &&
-        activeConversationStatus === "active" &&
-        activeConversationId
-    ) {
-        const ok = await apiSetStatus(activeConversationId, "full");
-        if (ok) {
-            activeConversationStatus = "full";
-            await loadConversation(activeConversationId);
-        }
+    if (pct >= 1.0 && canSend(activeConversationStatus)) {
+        changeStatus(view, "full");
     }
 }
 
@@ -742,38 +799,36 @@ function renderMessages(messages, status = "active") {
     updateTokenBar(messages);
 }
 
-async function loadConversation(id, resumeDream = true) {
+// Every persisted render, including completion of a send, gets a fresh
+// generation. No two outstanding reads can own the same message panel.
+async function loadConversation(id, resumeDream = true, { warning = "", error = "" } = {}) {
     selectConversation(id);
-    const generation = dreamGeneration;
-    findClose();
-
-    const conv = await apiGetConversation(id);
-    if (generation !== dreamGeneration || id !== activeConversationId) return;
-    if (!conv) {
-        renderNoConversation();
+    const view = captureView();
+    if (warning) chatNotice.textContent = warning;
+    requestError.textContent = error;
+    let conv;
+    try {
+        conv = await apiGetConversation(id);
+        if (conv.id !== id || !Array.isArray(conv.messages)) throw new Error("Invalid conversation");
+    } catch {
+        if (!view.current()) return;
+        requestError.textContent = `${error} Cannot load conversation. Reload to check saved messages.`.trim();
         // A retained intent may still explain a missing conversation.
-        if (resumeDream) requestDream(id);
+        if (resumeDream) requestDream(id, { discover: true });
         return;
     }
-
+    if (!view.current()) return;
     activeConversationStatus = conv.status || "active";
-
     renderChatPanel(activeConversationStatus);
     renderMessages(conv.messages, activeConversationStatus);
     refreshSidebar();
-
-    // A verified rollback restores active/full, and a lost response may already be locked.
     requestDream(id, { discover: true, quiet: !resumeDream });
-
-    if (canSend(activeConversationStatus)) {
-        document.getElementById("msgInput").focus();
-    }
+    if (pendingSends.has(id)) setBusy(true);
+    else if (canSend(activeConversationStatus)) document.getElementById("msgInput").focus();
 }
 
-async function sendMessage() {
-    if (isStreaming || !activeConversationId) return;
-    if (!canSend(activeConversationStatus)) return;
-
+async function sendMessage(view) {
+    if (!view.current() || pendingSends.has(view.id) || !canSend(activeConversationStatus)) return;
     if (!checkpointSelect.value) {
         requestError.textContent = "Select a checkpoint first.";
         return;
@@ -785,9 +840,10 @@ async function sendMessage() {
 
     input.value = "";
     input.style.height = "auto";
-    input.disabled = true;
-    document.getElementById("sendBtn").disabled = true;
-    isStreaming = true;
+    chatNotice.textContent = "";
+    pendingSends.set(view.id, view.generation);
+    countSequence++;
+    setBusy(true);
 
     const userTs = new Date().toISOString();
     appendMessage("user", text, false, userTs, null, userName);
@@ -795,13 +851,16 @@ async function sendMessage() {
     const bubble = appendMessage("assistant", "", true, new Date().toISOString(), null, null);
 
     let accumulated = "";
+    let error = "";
+    let warning = "";
+    let completed = false;
 
     try {
-        const res = await fetch(`/api/chat/conversations/${activeConversationId}/message`, {
+        const res = await fetch(`/api/chat/conversations/${view.id}/message`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                conversation_id: activeConversationId,
+                conversation_id: view.id,
                 message: text,
                 checkpoint: checkpointSelect.value,
                 active_modules: activeModules,
@@ -810,7 +869,11 @@ async function sendMessage() {
             }),
         });
 
-        await checkResponse(res);
+        if (!res.ok) {
+            const reason = res.status === 422 ? "invalid checkpoint or request" : "check the conversation and checkpoint";
+            error = `Chat request failed (HTTP ${res.status}): ${reason}.`;
+            return;
+        }
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -819,6 +882,7 @@ async function sendMessage() {
         while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            if (!view.current()) continue; // Drain without touching a reselected view.
 
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split("\n");
@@ -830,8 +894,14 @@ async function sendMessage() {
 
                 if (payload.error) throw new Error(payload.error);
                 if (payload.done) {
+                    completed = true;
                     bubble.classList.remove("streaming");
                     break;
+                }
+
+                if (payload.retrieval_warning) {
+                    warning = "Memory retrieval unavailable. Continuing without recalled context.";
+                    chatNotice.textContent = warning;
                 }
 
                 if (payload.memory) {
@@ -847,20 +917,19 @@ async function sendMessage() {
             }
         }
 
-    } catch (err) {
-        bubble.classList.remove("streaming");
-        requestError.textContent = `Chat request failed: ${err.message}`;
-        await refreshCheckpoints();
+        if (view.current() && !completed) throw new Error("Stream ended early");
+    } catch {
+        error = "Chat request failed. Check saved messages before sending again.";
     } finally {
-        isStreaming = false;
-        input.disabled = false;
-        document.getElementById("sendBtn").disabled = false;
-        input.focus();
-        refreshSidebar();
-        const conv = await apiGetConversation(activeConversationId);
-        if (conv) {
-            activeConversationStatus = conv.status || "active";
-            renderMessages(conv.messages, activeConversationStatus);
+        if (pendingSends.get(view.id) === view.generation) {
+            pendingSends.delete(view.id);
+            // On return to A, only trigger a fresh read; never transfer old
+            // tokens, diagnostics, or control state to that new selection.
+            if (activeConversationId === view.id) {
+                const notices = view.current() ? { warning, error } : {};
+                loadConversation(view.id, true, notices);
+                if (notices.error) refreshCheckpoints();
+            }
         }
     }
 }
@@ -975,11 +1044,15 @@ function populateSelector(select, choices, previous, placeholder) {
 }
 
 async function refreshCheckpoints(initial = false) {
+    const owner = captureView();
+    const sequence = ++checkpointSequence;
+    const current = () => sequence === checkpointSequence && owner.current();
     const refresh = document.getElementById("refreshCheckpoints");
     const notice = document.getElementById("checkpointNotice");
     refresh.disabled = true;
     try {
         const choices = await apiListCheckpoints();
+        if (!current()) return;
         const sources = choices.filter(c => c.filename === "latest.pt" || /^export:[0-9a-f]{32}$/.test(c.filename));
         const chat = initial ? "latest.pt" : checkpointSelect.value;
         const source = initial ? "latest.pt" : dreamSource.value;
@@ -991,10 +1064,10 @@ async function refreshCheckpoints(initial = false) {
         }
         notice.textContent = chat !== checkpointSelect.value || source !== dreamSource.value
             ? "Checkpoint or dream source unavailable. Select a replacement explicitly." : "";
-    } catch (err) {
-        notice.textContent = `Cannot list checkpoints: ${err.message}`;
+    } catch {
+        if (current()) notice.textContent = "Cannot list checkpoints. Refresh to retry.";
     } finally {
-        refresh.disabled = false;
+        if (current()) refresh.disabled = false;
     }
 }
 
@@ -1183,13 +1256,14 @@ async function initMemoryMeter() {
 // ── Init ─────────────────────────────────────────────────────────────────────
 
 document.getElementById("newConvBtn").addEventListener("click", async () => {
-    const conv = await apiNewConversation();
-    selectConversation(conv.id);
-    activeConversationStatus = "active";
-    renderChatPanel("active");
-    renderMessages([]);
-    await refreshSidebar();
-    document.getElementById("msgInput").focus();
+    selectConversation(null);
+    const view = captureView();
+    try {
+        const conv = await apiNewConversation();
+        if (view.current()) loadConversation(conv.id);
+    } catch {
+        if (view.current()) requestError.textContent = "Creation failed. Reload to check your conversations.";
+    }
 });
 
 initFindBar();
@@ -1197,9 +1271,7 @@ await Promise.all([refreshCheckpoints(true), initGenerationSettings(), initMemor
 
 const params = new URLSearchParams(window.location.search);
 const deepLinkId = params.get("conversation");
-if (deepLinkId) {
-    await refreshSidebar();
-    await loadConversation(deepLinkId);
-} else {
+if (!selectionGeneration) {
+    if (deepLinkId) loadConversation(deepLinkId);
     refreshSidebar();
 }

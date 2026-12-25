@@ -1,5 +1,8 @@
 """Inference selectors. Never interpret an export as a legacy checkpoint."""
-from hashlib import sha256
+from dataclasses import dataclass
+from hashlib import file_digest, sha256
+from io import BytesIO
+from threading import Lock
 import logging
 from pathlib import Path
 import stat
@@ -15,28 +18,98 @@ logger = logging.getLogger(config.LOGGER_NAME)
 PREFIX = 'export:'
 
 
-def legacy_header(filename: str, directory=None):
-    """Guard every legacy entry point, even metadata and model cache hits."""
+def _legacy_path(filename, directory):
     require(Path(filename).name == filename and filename.endswith('.pt') and ':' not in filename,
             'Expected a checkpoint filename or export:<generation>')
     path = (directory or config.CHECKPOINT_DIR) / filename
-    try:
-        info = path.lstat()
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                and not path.resolve().is_relative_to(config.EXPORT_DIR.resolve()),
-                'Checkpoint aliases are not supported')
-        header = torch.load(path, map_location='meta', weights_only=True)
-    except FileNotFoundError as exc:
-        raise ValueError(f'Checkpoint not found: {filename}') from exc
-    except Exception as exc:
-        raise ValueError(f'Cannot verify checkpoint {filename}: {exc}') from exc
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not path.resolve().is_relative_to(config.EXPORT_DIR.resolve()),
+            'Checkpoint aliases are not supported')
+    return path
+
+
+def _legacy_state(header):
     require(isinstance(header, dict) and header.get('schema') != SCHEMA
             and 'inference_only' not in header and 'generation' not in header,
             'Not a legacy checkpoint; use export:<generation> for inference exports')
     state = header.get('model', header)
     require(isinstance(state, dict) and all(isinstance(key, str) for key in state),
             'Invalid checkpoint state dictionary')
-    return path, state
+    return state
+
+
+def legacy_header(filename: str, directory=None):
+    """Guard legacy metadata and CLI entry points."""
+    try:
+        path = _legacy_path(filename, directory)
+        header = torch.load(path, map_location='meta', weights_only=True)
+    except FileNotFoundError as exc:
+        raise ValueError(f'Checkpoint not found: {filename}') from exc
+    except Exception as exc:
+        raise ValueError(f'Cannot verify checkpoint {filename}: {exc}') from exc
+    return path, _legacy_state(header)
+
+
+@dataclass(frozen=True)
+class _Revision:
+    location: Path
+    checkpoint: bytes
+    adapter: bytes | None
+
+
+# Only selection is serialized. Streams retain the model object, not this lock.
+_refresh = Lock()
+
+
+def _adapter_path(applies):
+    if not applies:
+        return None
+    path = config.LORA_BASE_PATH
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISREG(info.st_mode), 'Expected a regular base adapter')
+    return path
+
+
+def _digest(path):
+    if path is None:
+        return None
+    with path.open('rb') as stream:
+        return file_digest(stream, 'sha256').digest()
+
+
+def _web_legacy(filename, directory, device, cache, tokenizer):
+    path = _legacy_path(filename, directory)
+    location = path.resolve(strict=True)
+    checkpoint = path.read_bytes()
+    header = torch.load(BytesIO(checkpoint), map_location='meta', weights_only=True)
+    state = _legacy_state(header)
+    applies = loader.web_adapter_applies(state, header.get('config', {}))
+    base = _adapter_path(applies)
+    adapter = base.read_bytes() if base is not None else None
+    key = _Revision(location, sha256(checkpoint).digest(),
+                    sha256(adapter).digest() if adapter is not None else None)
+    tokenizer = tokenizer or tokenizers.load_tokenizer()
+    model = cache.get(key)
+    if model is None:
+        model = loader.load_web_model(checkpoint, adapter, tokenizer, device)
+
+    # Revalidate even on a hit: the checkpoint could change while reading the
+    # adapter. Never publish a partial refresh or redirect an existing stream.
+    current = _legacy_path(filename, directory)
+    require(current.resolve(strict=True) == location
+            and _digest(current) == key.checkpoint
+            and _digest(_adapter_path(applies)) == key.adapter,
+            'Model changed during selection; retry')
+    if key not in cache:
+        for old in list(cache):
+            if isinstance(old, _Revision) and old.location == location:
+                del cache[old]
+        cache[key] = model
+    return model, tokenizer
 
 
 def _export(generation, tokenizer):
@@ -81,14 +154,17 @@ def select(filename: str, device, *, cache=None, tokenizer=None, legacy_dir=None
         if cache is not None and key in cache:
             return cache[key], tokenizer
         model = model.to(device)
-    else:
+        if cache is not None:
+            cache[key] = model
+        return model, tokenizer
+    if cache is None:
         path, state = legacy_header(filename, legacy_dir)
         del state
-        key = filename
-        if cache is not None and key in cache:
-            return cache[key], tokenizer
-        model = loader.load_model(path, device)
-        tokenizer = tokenizer or tokenizers.load_tokenizer()
-    if cache is not None:
-        cache[key] = model
-    return model, tokenizer
+        return loader.load_model(path, device), tokenizer or tokenizers.load_tokenizer()
+    with _refresh:
+        try:
+            return _web_legacy(filename, legacy_dir, device, cache, tokenizer)
+        except Exception as exc:
+            # Deserializers raise a variety of exceptions on truncated or
+            # malformed inputs. The chat route must fail before appending.
+            raise ValueError('Cannot verify selected checkpoint or base adapter; retry') from exc
