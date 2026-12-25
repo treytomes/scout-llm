@@ -39,8 +39,12 @@ def require_training_source(repo, name):
         # Validate the entire selection before the trainer can auto-tokenize
         # anything. A directory or row flag by itself is not a generation.
         from .dataset import Dataset as CorpusDataset
-        path = CorpusDataset._root / name
-        reflective_stages.verify(path, tokenized=(path / 'tokenized').exists())
+        from ..preparation import selection_guard
+        path = CorpusDataset(name, normalizer).path
+        if not path.is_dir():
+            raise ValueError(f'{name}: missing reflective dataset')
+        with selection_guard(path):
+            reflective_stages.verify(path, tokenized=(path / 'tokenized').exists())
 
 
 def validate_unit(row, seen, location, *, tokenized):

@@ -1,14 +1,36 @@
+const operations = ["download", "normalize", "tokenize"];
+const hasText = value => typeof value === "string" && value.trim().length > 0;
+const active = state => state === "starting" || state === "running";
+
+function validStatus(data, name) {
+  if (data?.name !== name) return false;
+  const { state, operation, job_id, downloaded, normalized, tokenized } = data;
+  if (state === "idle") {
+    if (operation !== null || job_id !== null) return false;
+  } else {
+    if (!operations.includes(operation) || !hasText(job_id)) return false;
+    if (!active(state) && state !== "complete" && state !== "failed") return false;
+  }
+  return [downloaded, normalized, tokenized].every(value => typeof value === "boolean")
+    && (!normalized || downloaded) && (!tokenized || normalized)
+    && [data.downloaded_bytes, data.total_bytes].every(n => Number.isSafeInteger(n) && n >= 0)
+    && data.downloading === (active(state) && operation === "download")
+    && data.complete === (state === "complete")
+    && (state === "failed" ? hasText(data.error) : data.error === null);
+}
+
 class DatasetCard extends HTMLElement {
   connectedCallback() {
     this.datasetName = this.getAttribute("name");
 
     this.innerHTML = `
       <div class="dataset-card">
-        <h3>${this.datasetName}</h3>
+        <h3></h3>
         <div class="status">Checking...</div>
         <progress value="0" max="100" style="width:100%"></progress>
         <div class="pipeline-status" style="font-size:0.85em; color:#888; margin: 4px 0 8px;"></div>
         <div class="controls">
+          <button class="refresh secondary" hidden>Refresh status</button>
           <button class="download">Download</button>
           <button class="normalize secondary" style="display:none">Normalize</button>
           <button class="renormalize secondary" style="display:none">Re-normalize</button>
@@ -19,6 +41,7 @@ class DatasetCard extends HTMLElement {
       </div>
     `;
 
+    this.querySelector("h3").textContent = this.datasetName;
     this.statusEl          = this.querySelector(".status");
     this.progressEl        = this.querySelector("progress");
     this.pipelineEl        = this.querySelector(".pipeline-status");
@@ -29,217 +52,147 @@ class DatasetCard extends HTMLElement {
     this.previewButton     = this.querySelector(".preview");
     this.deleteButton      = this.querySelector(".delete");
 
-    this.downloadButton.addEventListener("click",    () => this.startDownload());
-    this.normalizeButton.addEventListener("click",   () => this.startNormalize());
-    this.renormalizeButton.addEventListener("click", () => this.startNormalize());
-    this.tokenizeButton.addEventListener("click",    () => this.startTokenize());
-    this.previewButton.addEventListener("click",   () => {
+    this.refreshButton = this.querySelector(".refresh");
+    this.refreshButton.addEventListener("click", () => this.refreshStatus());
+    this.downloadButton.addEventListener("click", () => this.start("download"));
+    this.normalizeButton.addEventListener("click", () => this.start("normalize"));
+    this.renormalizeButton.addEventListener("click", () => this.start("normalize"));
+    this.tokenizeButton.addEventListener("click", () => this.start("tokenize"));
+    this.previewButton.addEventListener("click", () => {
       window.location.href = `/datasets/preview?name=${encodeURIComponent(this.datasetName)}`;
     });
-    this.deleteButton.addEventListener("click", () => this.deleteDataset());
-
+    this.deleteButton.addEventListener("click", () => {
+      if (this.deleteButton.disabled) return;
+      this.statusEl.textContent = "Deleting...";
+      this.progressEl.value = 0;
+      this.request("", "DELETE");
+    });
     this.refreshStatus();
   }
 
   disconnectedCallback() {
-    if (this.progressTimer)  { clearInterval(this.progressTimer);  this.progressTimer  = null; }
-    if (this.normalizeTimer) { clearInterval(this.normalizeTimer); this.normalizeTimer = null; }
-    if (this.tokenizeTimer)  { clearInterval(this.tokenizeTimer);  this.tokenizeTimer  = null; }
+    this.cancel();
   }
 
-  async refreshStatus() {
-    const res = await fetch(`/api/datasets/${this.datasetName}/status`);
-    const data = await res.json();
+  cancel() {
+    clearTimeout(this.pollTimer);
+    clearTimeout(this.deadline);
+    this.controller?.abort();
+    this.controller = null;
+  }
 
-    const downloaded = data.downloaded ?? false;
-    const normalized = data.normalized ?? false;
-    const tokenized  = data.tokenized  ?? false;
+  lock() {
+    this.downloadButton.disabled = this.normalizeButton.disabled = true;
+    this.renormalizeButton.disabled = this.tokenizeButton.disabled = true;
+    this.deleteButton.disabled = true;
+    this.refreshButton.hidden = true;
+  }
 
-    const steps = [
+  uncertain(reason) {
+    this.cancel();
+    this.lock();
+    this.progressEl.value = 0;
+    this.statusEl.textContent = `${reason}. Refresh status to check before retrying.`;
+    this.refreshButton.hidden = false;
+  }
+
+  refreshStatus() {
+    this.statusEl.textContent = "Checking...";
+    this.previewButton.disabled = true;
+    return this.request("/status", "GET");
+  }
+
+  start(operation) {
+    const button = operation === "normalize" ? this.normalizeButton : this[`${operation}Button`];
+    if (button.disabled) return;
+    this.statusEl.textContent = `Starting ${operation}...`;
+    this.progressEl.value = 0;
+    return this.request(`/${operation}`, "POST", { operation });
+  }
+
+  // Only the current request can change the card, even if fetch or JSON parsing
+  // finishes after cancellation. Each poll gets a fresh deadline, not the job.
+  async request(path, method, expected = null) {
+    this.cancel();
+    this.lock();
+    const controller = new AbortController();
+    this.controller = controller;
+    this.deadline = setTimeout(() => this.uncertain("Request timed out"), 30000);
+    try {
+      const url = `/api/datasets/${encodeURIComponent(this.datasetName)}${path}`;
+      const response = await fetch(url, { method, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (!response.ok) {
+        this.uncertain(`Request failed (HTTP ${response.status})`);
+        return;
+      }
+      const data = await response.json();
+      if (controller.signal.aborted) return;
+      clearTimeout(this.deadline);
+      this.controller = null;
+
+      if (method === "POST") {
+        if (data?.status !== "started" || !hasText(data.job_id) || data.operation !== expected.operation) {
+          this.uncertain("Invalid job acknowledgment");
+          return;
+        }
+        this.poll(data);
+      } else if (method === "DELETE") {
+        if (data?.status !== "ok") this.uncertain("Invalid deletion response");
+        else this.refreshStatus();
+      } else if (!validStatus(data, this.datasetName)) {
+        this.uncertain("Invalid dataset status");
+      } else if (expected && (data.job_id !== expected.job_id || data.operation !== expected.operation)) {
+        this.uncertain("Job changed or no longer found");
+      } else {
+        this.renderStatus(data);
+      }
+    } catch {
+      if (!controller.signal.aborted) this.uncertain("Request failed or returned invalid data");
+    }
+  }
+
+  poll({ job_id, operation }) {
+    this.pollTimer = setTimeout(() => this.request("/status", "GET", { job_id, operation }), 1500);
+  }
+
+  renderStatus(data) {
+    const { downloaded, normalized, tokenized, operation, state } = data;
+    this.pipelineEl.textContent = [
       downloaded ? "raw ✓" : "raw ✗",
       normalized ? "normalized ✓" : "normalized ✗",
-      tokenized  ? "tokenized ✓"  : "tokenized ✗",
-    ];
-    this.pipelineEl.textContent = steps.join("  →  ");
-
-    if (data.downloading) {
-      this.statusEl.textContent = "Downloading...";
-      this.downloadButton.disabled         = true;
-      this.normalizeButton.style.display   = "none";
-      this.renormalizeButton.style.display = "none";
-      this.tokenizeButton.style.display    = "none";
-      this.deleteButton.disabled           = true;
-      this.trackProgress();
-      return;
-    }
-
-    if (downloaded) {
-      this.downloadButton.disabled = true;
-      this.deleteButton.disabled   = false;
-
-      if (!normalized) {
-        this.statusEl.textContent = "Downloaded — needs normalization";
-        this.normalizeButton.style.display   = "inline-block";
-        this.normalizeButton.disabled        = false;
-        this.renormalizeButton.style.display = "none";
-        this.tokenizeButton.style.display    = "none";
-      } else if (!tokenized) {
-        this.statusEl.textContent = "Normalized — needs tokenization";
-        this.normalizeButton.style.display   = "none";
-        this.renormalizeButton.style.display = "inline-block";
-        this.renormalizeButton.disabled      = false;
-        this.tokenizeButton.style.display    = "inline-block";
-        this.tokenizeButton.disabled         = false;
-      } else {
-        this.statusEl.textContent = "Ready";
-        this.normalizeButton.style.display   = "none";
-        this.renormalizeButton.style.display = "inline-block";
-        this.renormalizeButton.disabled      = false;
-        this.tokenizeButton.style.display    = "none";
-      }
-      this.progressEl.value = 100;
-    } else {
-      this.statusEl.textContent            = "Not downloaded";
-      this.progressEl.value                = 0;
-      this.downloadButton.disabled         = false;
-      this.deleteButton.disabled           = true;
-      this.normalizeButton.style.display   = "none";
-      this.renormalizeButton.style.display = "none";
-      this.tokenizeButton.style.display    = "none";
-    }
-
+      tokenized ? "tokenized ✓" : "tokenized ✗",
+    ].join("  →  ");
     this.previewButton.disabled = !downloaded;
-  }
+    this.normalizeButton.style.display = downloaded && !normalized ? "inline-block" : "none";
+    this.renormalizeButton.style.display = normalized ? "inline-block" : "none";
+    this.tokenizeButton.style.display = normalized && !tokenized ? "inline-block" : "none";
 
-  async startDownload() {
-    this.downloadButton.disabled = true;
-    this.deleteButton.disabled   = true;
-    this.normalizeButton.style.display = "none";
-    this.normalizeButton.disabled = true;
-    this.tokenizeButton.style.display  = "none";
-    let res;
-    try {
-      res = await fetch(`/api/datasets/${this.datasetName}/download`, { method: "POST" });
-    } catch (err) {
-      this.statusEl.textContent = `Download failed: ${err.message}`;
-      this.downloadButton.disabled = false;
-      this.deleteButton.disabled = false;
-      return;
-    }
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      this.statusEl.textContent = `Download error ${res.status}: ${body?.detail ?? res.statusText}`;
-      this.downloadButton.disabled = false;
-      this.deleteButton.disabled = false;
-      return;
-    }
-    this.statusEl.textContent = "Starting download...";
-    this.trackProgress();
-  }
-
-  async startNormalize() {
-    this.normalizeButton.disabled        = true;
-    this.renormalizeButton.disabled      = true;
-    this.renormalizeButton.style.display = "none";
-    this.tokenizeButton.style.display    = "none";
-    this.statusEl.textContent = "Normalizing...";
-    await fetch(`/api/datasets/${this.datasetName}/normalize`, { method: "POST" });
-    this.pollNormalize();
-  }
-
-  async startTokenize() {
-    this.tokenizeButton.disabled = true;
-    this.statusEl.textContent = "Tokenizing...";
-    await fetch(`/api/datasets/${this.datasetName}/tokenize`, { method: "POST" });
-    this.pollTokenize();
-  }
-
-  pollNormalize() {
-    if (this.normalizeTimer) return;
-    this.normalizeTimer = setInterval(async () => {
-      const res  = await fetch(`/api/datasets/${this.datasetName}/status`);
-      const data = await res.json();
-      if (data.normalized) {
-        clearInterval(this.normalizeTimer);
-        this.normalizeTimer = null;
-        this.refreshStatus();
-      } else {
-        this.statusEl.textContent = "Normalizing...";
+    if (active(state)) {
+      this.statusEl.textContent = `${operation}: ${state}`;
+      this.progressEl.value = 0;
+      if (data.downloading) {
+        const { downloaded_bytes, total_bytes } = data;
+        if (total_bytes) this.progressEl.value = Math.min(99, 100 * downloaded_bytes / total_bytes);
+        this.statusEl.textContent += ` — ${downloaded_bytes.toLocaleString()} bytes downloaded`;
       }
-    }, 1500);
-  }
-
-  pollTokenize() {
-    if (this.tokenizeTimer) return;
-    this.tokenizeTimer = setInterval(async () => {
-      const res  = await fetch(`/api/datasets/${this.datasetName}/status`);
-      const data = await res.json();
-      if (data.tokenized) {
-        clearInterval(this.tokenizeTimer);
-        this.tokenizeTimer = null;
-        this.refreshStatus();
-      } else {
-        this.statusEl.textContent = "Tokenizing...";
-      }
-    }, 1500);
-  }
-
-  async trackProgress() {
-    if (this.progressTimer) return;
-    this.progressTimer = setInterval(async () => {
-      try {
-        const res  = await fetch(`/api/datasets/${this.datasetName}/progress`);
-        const data = await res.json();
-
-        const downloaded = Number(data.downloaded_bytes ?? 0);
-        const total      = Number(data.total_bytes);
-
-        if (Number.isFinite(total) && total > 0) {
-          const percent = (downloaded / total) * 100;
-          if (Number.isFinite(percent)) {
-            this.progressEl.value     = percent;
-            this.statusEl.textContent = `Downloading ${percent.toFixed(1)}%`;
-          }
-        } else {
-          this.statusEl.textContent = `${downloaded.toLocaleString()} bytes downloaded`;
-        }
-
-        if (data.complete) {
-          clearInterval(this.progressTimer);
-          this.progressTimer = null;
-          this.refreshStatus();
-        }
-      } catch (err) {
-        console.error("Progress update failed", err);
-      }
-    }, 1000);
-  }
-
-  async deleteDataset() {
-    this.deleteButton.disabled = true;
-    let res;
-    try {
-      res = await fetch(`/api/datasets/${this.datasetName}`, { method: "DELETE" });
-    } catch (err) {
-      this.statusEl.textContent = `Delete failed: ${err.message}`;
-      this.deleteButton.disabled = false;
+      this.poll(data);
       return;
     }
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      this.statusEl.textContent = `Delete error ${res.status}: ${body?.detail ?? res.statusText}`;
-      this.deleteButton.disabled = false;
+
+    this.downloadButton.disabled = downloaded;
+    this.deleteButton.disabled = !downloaded;
+    this.normalizeButton.disabled = this.renormalizeButton.disabled = !downloaded;
+    this.tokenizeButton.disabled = !normalized || tokenized;
+    this.progressEl.value = downloaded && state !== "failed" ? 100 : 0;
+    if (state === "failed") {
+      this.statusEl.textContent = `${operation} failed: ${data.error}`;
       return;
     }
-    if (this.progressTimer)  { clearInterval(this.progressTimer);  this.progressTimer  = null; }
-    if (this.normalizeTimer) { clearInterval(this.normalizeTimer); this.normalizeTimer = null; }
-    if (this.tokenizeTimer)  { clearInterval(this.tokenizeTimer);  this.tokenizeTimer  = null; }
-    this.progressEl.value        = 0;
-    this.statusEl.textContent    = "Deleted";
-    this.normalizeButton.style.display = "none";
-    this.tokenizeButton.style.display  = "none";
-    this.downloadButton.disabled = false;
-    this.pipelineEl.textContent  = "";
+    const availability = !downloaded ? "Not downloaded"
+      : !normalized ? "Downloaded — needs normalization"
+      : !tokenized ? "Normalized — needs tokenization" : "Ready";
+    this.statusEl.textContent = state === "complete" ? `${operation} complete — ${availability}` : availability;
   }
 }
 

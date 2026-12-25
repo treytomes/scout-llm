@@ -39,11 +39,23 @@ data/datasets/{name}/
 
 1. Obtain raw data through the download job or generation scripts.
 2. Run a full-dataset normalizer override when needed; otherwise filter then map each row.
-3. Save normalized rows to disk. Reflective and DailyDialog preparation require fresh outputs; some older paths still replace existing artifacts.
+3. Save normalized rows to disk. Reflective and DailyDialog preparation require fresh outputs; ordinary preparation selects a replacement only after validation.
 4. Encode `chunk` with `add_special_tokens=False` and save `tokens`.
 5. At training time, build shifted next-token input/label tensors.
 
-Reflective readiness uses manifests, not directory existence. Other datasets may still use directory presence. Generated/local data needs its own provenance and validation record.
+### Preparation jobs and recovery
+
+Use registered dataset names. The web API, direct preparation and automatic trainer tokenization share one nonblocking writer reservation per name across cooperating Linux processes. A download prefers the configured local source over Hugging Face and includes normalization as one job. Only successful publication replaces current data. Re-normalization of ordinary datasets retains raw and invalidates prior tokens on success. Tokenization keeps raw and normalized inputs. DailyDialog and reflective outputs are not overwritten; use fresh destinations. Named #32 dialogue blends are sealed, even when raw-only: generic preparation and deletion are refused.
+
+POST `/api/datasets/{name}/download`, `/normalize` or `/tokenize` returns `status: started`, `job_id` and `operation` on admission. Invalid names or missing source configuration return 400, unknown registrations 404, conflicts/protected data/missing prerequisites 409. Launch failures return 500 with the admitted ID. DELETE remains synchronous and must acquire the same reservation. `/status` and `/progress` expose the latest job (`idle`, `starting`, `running`, `complete`, `failed`). `downloading` describes an active download only. `complete` describes successful completion of that attempt. Byte counters may be zero when unavailable. The next admitted job supersedes this record; successful deletion clears it.
+
+The three availability flags describe the **selected data**, not the latest attempt. A failed replacement can leave all three true. The card tracks the specific job, reattaches on reload and stops on uncertainty. Use Refresh after a lost response or a 30-second request timeout. Check the current ID and availability before retrying manually. Never assume a timed-out request cancelled the operation. A lost writer is reconciled against the verified generation ID; work is not replayed automatically.
+
+The live directory remains `data/datasets/{name}`. Staging and retained generations occupy sibling `.history-*/{name}` directories. Linux atomic directory exchange preserves displaced data; fresh installs require atomic no-replace. A history directory may instead contain an interrupted candidate. **Do not select history by timestamp.** Verify its `.generation` evidence, stage hashes, upstream links and source provenance before considering recovery. Legacy data without generation evidence is structurally checked, not authenticated. No automatic pruning, rollback or migration occurs. Keep space for copied inputs, new outputs, caches and retained history. On damage preserve the original and history, verify the source independently and prepare a fresh registered name. Never edit a live tree to simulate readiness.
+
+Locks and latest job records are outside the dataset in `data/datasets/.preparation/`. Do not remove lock files while processes are active. Readers reopen and validate actual splits, rows and digests; this adds I/O. Verification re-encodes staged tokens to check their order. These guarantees cover cooperating local writers and process interruption, not external mutation or power loss. Generator scripts and registry maintenance are separate from the preparation API.
+
+Offline dataset card checks (Node built-ins only): `node --test tests/dataset-card.test.mjs`. These run separately from Python coverage.
 
 ## Dataset-specific choices
 

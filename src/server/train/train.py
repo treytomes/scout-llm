@@ -150,9 +150,10 @@ def _training_parts(repo, names, tokenizer, block_size):
         source = repo.get_dataset(name)
         if not source.is_tokenized():
             source.tokenize()
+        read_split = source.token_reader() if hasattr(source, 'token_reader') else source.get_tokenized
         for split, parts in [('train', train_parts), ('validation', val_parts)]:
             try:
-                rows = source.get_tokenized(split)
+                rows = read_split(split)
             except KeyError as exc:
                 if split == 'validation':
                     continue

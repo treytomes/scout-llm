@@ -59,6 +59,10 @@ def test_full_and_sample_complete_index(tmp_path, monkeypatch, caplog):
     train = hf.Dataset.from_list(rows)
     validation = hf.Dataset.from_list(intact(0))
     monkeypatch.setattr(Dataset, '_root', tmp_path)
+    from corpus.dataset_repository import DatasetRepository
+    registry = tmp_path / 'datasets.json'
+    registry.write_text('{"talk":{"normalizer":"DailyDialogNormalizer"}}')
+    monkeypatch.setattr(DatasetRepository, '_dataset_file', registry)
     ds = Dataset('talk', 'DailyDialogNormalizer')
     hf.DatasetDict(train=train, validation=validation).save_to_disk(ds.path / 'raw')
     n = DailyDialogNormalizer()

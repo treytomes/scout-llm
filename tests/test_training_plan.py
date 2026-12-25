@@ -34,7 +34,9 @@ class Tokenizer:
 @pytest.fixture
 def corpus(tmp_path, monkeypatch):
     monkeypatch.setattr(Dataset, '_root', tmp_path)
-    (tmp_path / 'fixture' / 'normalized').mkdir(parents=True)
+    root = tmp_path / 'fixture'
+    (root / 'normalized').mkdir(parents=True)
+    (root / 'raw').mkdir()
     registry = tmp_path / 'datasets.json'
     registry.write_text(json.dumps({'fixture': {'normalizer': 'TinyStoriesNormalizer'}}))
     monkeypatch.setattr(routes.repo, '_dataset_file', registry)
@@ -44,7 +46,16 @@ def corpus(tmp_path, monkeypatch):
         'train': datasets.Dataset.from_dict({'chunk': ['10234', '59']}),
         'validation': datasets.Dataset.from_dict({'chunk': ['6']}),
     })
-    monkeypatch.setattr(datasets, 'load_from_disk', lambda path: splits)
+    def load(path, **kwargs):
+        rows = {}
+        for key, split in splits.items():
+            chunks = list(split['chunk'])
+            columns = ({'text': chunks} if path.name == 'raw' else
+                       {'source': ['TinyStories'] * len(chunks), 'chunk': chunks})
+            rows[key] = datasets.Dataset.from_dict(columns)
+        return datasets.DatasetDict(rows)
+
+    monkeypatch.setattr(datasets, 'load_from_disk', load)
     return splits, tokenizer
 
 
@@ -100,7 +111,8 @@ def test_plan_matches_full_pass(corpus, split, raw, samples, targets, ignored, s
 def test_missing_split_never_falls_back(corpus, monkeypatch, single, preview):
     splits, tokenizer = corpus
     if single:
-        monkeypatch.setattr(datasets, 'load_from_disk', lambda path: splits['train'])
+        load = datasets.load_from_disk
+        monkeypatch.setattr(datasets, 'load_from_disk', lambda path, **kw: load(path, **kw)['train'])
     status, data = request(preview=preview, split_name='missing')
     assert status == 422 and 'missing' in data['detail']
     assert not tokenizer.calls
