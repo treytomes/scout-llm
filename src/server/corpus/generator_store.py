@@ -1,0 +1,193 @@
+"""Single-operator, per-path publication for the original dialogue generators."""
+import json
+import math
+import os
+from pathlib import Path
+import stat
+from tempfile import TemporaryDirectory
+
+from .local_files import exchange, tree_digest
+
+
+class PreservationError(Exception):
+    """Safe CLI diagnostic: never print the failed row or parser input."""
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate key')
+        result[key] = value
+    return result
+
+
+def _finite(text):
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError('Nonfinite number')
+    return number
+
+
+def parse_registry(text, name):
+    data = json.loads(text, object_pairs_hook=_unique, parse_float=_finite, parse_constant=_finite)
+    if not isinstance(data, dict) or any(not k.strip() or not isinstance(v, dict) for k, v in data.items()):
+        raise ValueError('Invalid registry')
+    if name in data:
+        entry = data[name]
+        if entry.get('normalizer') != 'ScoutDialogueNormalizer' or any(
+                entry.get(k) not in (None, '') for k in ('hf_path', 'local_path')):
+            raise ValueError('Conflicting registration')
+    return data
+
+
+def _stat(path):
+    if path.parent.resolve() != path.parent.absolute():
+        raise ValueError('Linked directory')
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _registry(path, name):
+    try:
+        info = _stat(path)
+        if info is None:
+            return {}, None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('Invalid registry path')
+        raw = path.read_bytes()
+        return parse_registry(raw.decode('utf-8'), name), raw
+    except Exception:
+        raise PreservationError(f'Cannot verify {path}; check registry JSON, permissions and registration.') from None
+
+
+def _identity(path):
+    try:
+        info = _stat(path)
+        for marker in ('normalized', 'tokenized', '.generation', 'manifest.json', 'rows.jsonl'):
+            if _stat(path.parent / marker) is not None:
+                raise ValueError('Prepared or sealed')
+        if info is None:
+            return None
+        return info.st_dev, info.st_ino, tree_digest(path)
+    except Exception:
+        raise PreservationError(f'Cannot verify {path}; use original raw-only data, not a linked, managed or prepared version.') from None
+
+
+def _rows(path, *, staged=False):
+    import datasets as hf
+    # Reject layouts where HF would silently choose one representation over another.
+    flat = (path / 'state.json').exists()
+    if flat == (path / 'dataset_dict.json').exists() or (flat and staged):
+        raise ValueError('Ambiguous layout')
+    folder = path if flat else path / 'train'
+    if not flat:
+        if {p.name for p in path.iterdir()} != {'dataset_dict.json', 'train'}:
+            raise ValueError('Unexpected split or file')
+        if json.loads((path / 'dataset_dict.json').read_text(), object_pairs_hook=_unique)['splits'] != ['train']:
+            raise ValueError('Expected train only')
+    state = json.loads((folder / 'state.json').read_text(), object_pairs_hook=_unique)
+    files = [item['filename'] for item in state['_data_files']]
+    if not files or len(set(files)) != len(files) or any(Path(f).name != f or not f.endswith('.arrow') for f in files):
+        raise ValueError('Invalid shards')
+    if {p.name for p in folder.iterdir()} != {'state.json', 'dataset_info.json', *files}:
+        raise ValueError('Unexpected raw inventory')
+    data = hf.load_from_disk(str(path))
+    if isinstance(data, hf.DatasetDict):
+        if set(data) != {'train'}:
+            raise ValueError('Unexpected splits')
+        data = data['train']
+    if not isinstance(data, hf.Dataset) or data.column_names != ['text'] or getattr(data.features['text'], 'dtype', None) not in ('string', 'large_string'):
+        raise ValueError('Expected text column')
+    rows = []
+    for row in data:
+        text = row['text']
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError('Expected nonblank text')
+        rows.append({'text': text})
+    if len(rows) != len(data):
+        raise ValueError('Incomplete iteration')
+    return rows
+
+
+def load_existing(path):
+    before = _identity(path)
+    if before is None:
+        return []
+    try:
+        rows = _rows(path)
+        if before != _identity(path):
+            raise ValueError('Changed during load')
+        return rows
+    except Exception:
+        raise PreservationError(f'Cannot read {path}; verify original train/text data and permissions before retrying.') from None
+
+
+class GeneratorStore:
+    def __init__(self, raw, registry, name):
+        self.raw, self.registry, self.name = raw, registry, name
+        self.entries, self.registry_bytes = _registry(registry, name)
+        self.identity = _identity(raw)
+        self.rows = load_existing(raw)
+        self.checkpoint = False
+        self._check()
+
+    def _check(self):
+        if _registry(self.registry, self.name)[1] != self.registry_bytes:
+            raise PreservationError(f'Registry changed at {self.registry}; inspect it before retrying.')
+        if _identity(self.raw) != self.identity:
+            raise PreservationError(f'Dataset changed at {self.raw}; inspect it before retrying.')
+
+    def save(self, rows):
+        import datasets as hf
+        from .bounded import rename_noreplace
+        self._check()
+        if not rows or rows[:len(self.rows)] != self.rows:
+            raise PreservationError(f'Checkpoint would discard existing rows at {self.raw}.')
+        try:
+            self.raw.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=self.raw.parent, prefix='.checkpoint-') as tmp:
+                stage = Path(tmp) / 'raw'
+                hf.DatasetDict(train=hf.Dataset.from_list(rows)).save_to_disk(str(stage))
+                identity = _identity(stage)
+                if _rows(stage, staged=True) != rows or identity != _identity(stage):
+                    raise ValueError('Checkpoint verification failed')
+                self._check()
+                if self.identity is None:
+                    rename_noreplace(stage, self.raw)
+                else:
+                    exchange(stage, self.raw)
+                self.identity = identity
+                self.checkpoint = True
+                self.rows = list(rows)
+        except PreservationError:
+            raise
+        except Exception:
+            raise PreservationError(f'Checkpoint error at {self.raw}; inspect the selected rows before retrying.') from None
+
+    def register(self, entry):
+        from .bounded import rename_noreplace
+        try:
+            self._check()
+            if not self.rows:
+                raise ValueError('Cannot register an empty corpus')
+            if self.name in self.entries:
+                return False
+            updated = {**self.entries, self.name: entry}
+            with TemporaryDirectory(dir=self.registry.parent, prefix='.registry-') as tmp:
+                stage = Path(tmp) / 'datasets.json'
+                stage.write_text(json.dumps(updated, indent=2, allow_nan=False), encoding='utf-8')
+                if _registry(stage, self.name)[0] != updated:
+                    raise ValueError('Registration mismatch')
+                self._check()
+                if self.registry_bytes is None:
+                    rename_noreplace(stage, self.registry)
+                else:
+                    os.replace(stage, self.registry)
+            return True
+        except Exception:
+            result = 'Checkpoint saved' if self.checkpoint else 'Existing checkpoint retained'
+            raise PreservationError(f'{result} at {self.raw}; registration failed at {self.registry}. '
+                                    'Inspect both paths, then rerun with the same target count.') from None

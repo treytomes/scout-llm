@@ -4,7 +4,6 @@ The directory at root/name *is* the selection. Put candidates below a unique
 hidden sibling so #31 sees the real dataset name, and exchange the entire tree:
 the displaced selection is already in history even if the worker dies immediately.
 """
-import ctypes
 from hashlib import file_digest, sha256
 import json
 import os
@@ -18,6 +17,7 @@ from . import reflective_stages
 from .bounded import MAX_RAW_BYTES, check_text, rename_noreplace
 from .models.packed_chunk_dataset import reflective_source
 from .preparation import selection_guard
+from .local_files import exchange as _exchange, tree_digest
 
 
 _STAGES = ('raw', 'normalized', 'tokenized')
@@ -62,9 +62,6 @@ def _raw(row, name, reflective):
 
 
 def _stage(path, stage, name, previous):
-    # Lazy import: the #32 CLI imports the dataset repository itself.
-    from .dialogue_merge import tree_digest
-
     folder = path / stage
     digest = tree_digest(folder)  # includes shard order, state, schema and manifests; rejects links
     data = hf.load_from_disk(folder, keep_in_memory=False)
@@ -193,17 +190,6 @@ def _identity(path):
         info = p.lstat()
         return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
     return {p.relative_to(path): stat_key(p) for p in (path, *path.rglob('*'))}
-
-
-def _exchange(candidate, path):
-    rename = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
-    if rename is None:
-        raise RuntimeError('Atomic replacement requires renameat2')
-    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    # AT_FDCWD and RENAME_EXCHANGE. Never emulate with two separate renames.
-    if rename(-100, os.fsencode(candidate), -100, os.fsencode(path), 2):
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), str(path))
 
 
 def publish(path: Path, normalizer_name: str | None, operation: str, job_id: str, build) -> None:

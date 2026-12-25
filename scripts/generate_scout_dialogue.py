@@ -46,7 +46,6 @@ Usage:
 """
 
 import argparse
-import json
 import random
 import re
 import sys
@@ -56,6 +55,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
+from server.corpus.generator_store import GeneratorStore, PreservationError, load_existing
 from server.ai_clients.ollama_client import OllamaClient, OllamaError, add_ollama_args, resolve_options
 
 DATASET_NAME = "scout_dialogue"
@@ -219,52 +219,34 @@ def normalize_dialogue(dialogue: str) -> str:
     return text
 
 
-def load_existing(raw_dir: Path) -> list[dict]:
-    """Load any already-saved rows from a prior run."""
-    from datasets import load_from_disk, DatasetDict
-    if not raw_dir.exists():
-        return []
-    try:
-        ds = load_from_disk(str(raw_dir))
-        if isinstance(ds, DatasetDict):
-            ds = ds["train"]
-        return [{"text": row["text"]} for row in ds]
-    except Exception:
-        return []
+def save_dataset(rows, raw_dir, *, store=None):
+    (store or GeneratorStore(raw_dir, DATASETS_JSON, DATASET_NAME)).save(rows)
 
 
-def save_dataset(rows: list[dict], raw_dir: Path):
-    """Save rows as a HuggingFace DatasetDict at raw_dir."""
-    from datasets import Dataset, DatasetDict
-    ds = DatasetDict({"train": Dataset.from_list(rows)})
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    ds.save_to_disk(str(raw_dir))
-
-
-def register_dataset():
-    """Add scout_dialogue to datasets.json if not already present."""
-    try:
-        registry = json.loads(DATASETS_JSON.read_text())
-    except Exception:
-        registry = {}
-    if DATASET_NAME not in registry:
-        registry[DATASET_NAME] = {
-            "hf_path": None,
-            "normalizer": "ScoutDialogueNormalizer",
-            "description": (
-                "Synthetic Scout-voice dialogues generated through Ollama. "
-                "Covers SODA/DailyDialog situation types (personal, relational, "
-                "practical, reflective) with Scout speaking as herself rather "
-                "than as a generic social-script character."
-            ),
-        }
-        DATASETS_JSON.write_text(json.dumps(registry, indent=2))
+def register_dataset(store):
+    entry = {
+        "hf_path": None,
+        "normalizer": "ScoutDialogueNormalizer",
+        "description": (
+            "Synthetic Scout-voice dialogues generated through Ollama. "
+            "Covers SODA/DailyDialog situation types (personal, relational, "
+            "practical, reflective) with Scout speaking as herself rather "
+            "than as a generic social-script character."
+        ),
+    }
+    if store.register(entry):
         print(f"Registered '{DATASET_NAME}' in datasets.json")
 
 
-# ── Main ──────────────────────────────────────────────────────────────────────
-
 def main():
+    try:
+        _generate()
+    except PreservationError as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+def _generate():
     parser = argparse.ArgumentParser(description="Generate Scout identity dialogue corpus")
     parser.add_argument("--num", "-n", type=int, default=500,
                         help="Number of dialogues to generate (default: 500)")
@@ -291,10 +273,11 @@ def main():
     print(f"  Dry run:  {args.dry_run}")
     print()
 
+    store = None if args.dry_run else GeneratorStore(raw_dir, DATASETS_JSON, DATASET_NAME)
     client = OllamaClient(options)
 
     # Load any already-generated rows so we can resume
-    existing = [] if args.dry_run else load_existing(raw_dir)
+    existing = [] if args.dry_run else store.rows
     already = len(existing)
     if already:
         print(f"  Resuming: {already} dialogues already saved, generating {args.num - already} more")
@@ -345,7 +328,7 @@ def main():
             generated += 1
             # Save incrementally every 10 dialogues so progress survives interruption
             if generated % 10 == 0:
-                save_dataset(rows, raw_dir)
+                save_dataset(rows, raw_dir, store=store)
                 print(f"  -> checkpoint saved ({len(rows)} total)")
             else:
                 print(f"  -> ok ({len(rows)} total)")
@@ -355,9 +338,9 @@ def main():
 
     # Final save
     if not args.dry_run and generated:
-        save_dataset(rows, raw_dir)
+        save_dataset(rows, raw_dir, store=store)
     if not args.dry_run and rows and (generated or already >= args.num):
-        register_dataset()
+        register_dataset(store)
 
     print()
     print(f"Done.")
