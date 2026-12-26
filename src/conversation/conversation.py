@@ -22,11 +22,12 @@ from server.ai_clients.ollama_client import positive_seconds
 
 from conversation_log import (
     SPEAKERS,
+    ScoutRequest,
+    scout_snapshot,
     read_turns,
     append_turn,
     append_signal,
     format_as_dialogue,
-    get_latest_signal,
 )
 
 AUTOMATED_SPEAKERS = {"Scout", "Claude"}
@@ -35,15 +36,31 @@ POLL_INTERVAL = 1.0
 
 
 def wait_for_response(
-    log_path: Path, speaker: str, turns_before: int, timeout: float = RESPONSE_TIMEOUT
+    log_path: Path, speaker: str, turns_before: int | ScoutRequest, timeout: float = RESPONSE_TIMEOUT
 ) -> str | None:
     """Wait until the automated speaker has written their turn."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        turns = read_turns(log_path)
-        spoken = [t for t in turns if t.get("speaker") == speaker]
-        if len(spoken) > sum(1 for t in turns[:turns_before] if t.get("speaker") == speaker):
-            return spoken[-1]["text"]
+        if isinstance(turns_before, ScoutRequest):
+            expected = turns_before.snapshot
+            try:
+                current, turns = scout_snapshot(log_path)
+            except (OSError, ValueError, RecursionError):
+                return None
+            if (current is None or (current.device, current.inode) != (expected.device, expected.inode)
+                    or not current.raw.startswith(expected.raw)):
+                return None
+            # Only the first record after the exact invitation can answer it.
+            offset = turns_before.baseline + 1
+            if len(turns) > offset:
+                reply = turns[offset]
+                return reply['text'] if reply.get('speaker') == speaker else None
+        else:
+            # Keep the legacy Ollama wait semantics and numeric baseline.
+            turns = read_turns(log_path)
+            spoken = [t for t in turns[turns_before:] if t.get('speaker') == speaker]
+            if spoken:
+                return spoken[-1]['text']
         time.sleep(min(POLL_INTERVAL, max(0, deadline - time.monotonic())))
     return None
 
@@ -97,11 +114,10 @@ def main():
     try:
         while True:
             speaker = order[turn_index % len(order)]
-            turns_before = len(read_turns(log_path))
 
             if speaker in AUTOMATED_SPEAKERS:
                 print(f"[Signaling {speaker}...]")
-                append_signal(log_path, speaker)
+                turns_before = append_signal(log_path, speaker)
 
                 response = wait_for_response(log_path, speaker, turns_before, args.response_timeout)
                 if response is None:

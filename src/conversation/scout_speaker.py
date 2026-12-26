@@ -21,12 +21,7 @@ import config
 from ai_clients.tokenizer import load_tokenizer
 from model.loader import load_model
 from cli_repl import stream_generate
-from conversation_log import (
-    read_turns,
-    append_turn,
-    format_as_dialogue,
-    get_latest_signal,
-)
+from conversation_log import LockError, format_as_dialogue, publish_scout, scout_snapshot
 
 STOP_SEQUENCES = ["[Trey]", "[Claude]"]
 POLL_INTERVAL = 2.0
@@ -76,22 +71,33 @@ def main():
     tokenizer = load_tokenizer()
     print(f"Scout ready. Watching {log_path}...")
 
-    last_seen_count = 0
-
+    attempted = None
     while True:
-        turns = read_turns(log_path)
-
-        if len(turns) != last_seen_count:
-            last_seen_count = len(turns)
-            signal = get_latest_signal(turns)
-
-            if signal == "Scout":
-                dialogue = format_as_dialogue(turns)
+        try:
+            snapshot, turns = scout_snapshot(log_path)
+        except LockError:
+            sys.exit('Cannot lock the conversation. Inspect the log before restarting.')
+        except (OSError, ValueError, RecursionError):
+            print('Unreadable or incomplete conversation; waiting for a valid log.', file=sys.stderr)
+        else:
+            if snapshot != attempted and turns and turns[-1].get('signal') == 'Scout':
+                attempted = snapshot
                 print("\n[Scout is thinking...]")
-                response = generate_scout_turn(model, tokenizer, device, dialogue)
-                print(f"[Scout] {response}")
-                append_turn(log_path, "Scout", response)
-
+                try:
+                    response = generate_scout_turn(model, tokenizer, device, format_as_dialogue(turns))
+                    if not response.strip():
+                        raise ValueError('Empty response')
+                except Exception:
+                    print('Scout generation failed; waiting for a fresh signal.', file=sys.stderr)
+                else:
+                    try:
+                        published = publish_scout(log_path, snapshot, response)
+                    except (LockError, OSError, ValueError):
+                        sys.exit('Scout write or lock failed. Inspect the log before restarting.')
+                    if published:
+                        print(f"[Scout] {response}")
+                    else:
+                        print('Scout turn superseded; response discarded.', file=sys.stderr)
         time.sleep(args.poll)
 
 
