@@ -32,6 +32,14 @@ def _require(condition):
         raise ValueError('Invalid or mismatched dataset generation')
 
 
+def _outputs(path, name, operation, variant):
+    if variant is None:
+        return _STAGES[:_OUTPUTS[operation]]
+    _require(variant == 'calibration-v1' and path.name == 'voice_calibration'
+             and name == 'TinyStoriesDialogueNormalizer' and operation == 'download')
+    return _STAGES
+
+
 def _sealed(path):
     # A surviving marker is enough to protect even a damaged #32 publication.
     return any(os.path.lexists(folder / marker) for folder in (path, path / 'raw')
@@ -125,7 +133,10 @@ def _record(path, name):
     record = json.loads(raw)
     _require(record['version'] == 1 and record['dataset'] == path.name and record['job_id'])
     _require(name is None or name == record['normalizer'])
-    _require(set(record['stages']) == set(_STAGES[:_OUTPUTS[record['operation']]]))
+    if 'variant' in record:
+        _require(record['variant'] is not None)
+    outputs = _outputs(path, record['normalizer'], record['operation'], record.get('variant'))
+    _require(set(record['stages']) == set(outputs))
     return record
 
 
@@ -192,7 +203,9 @@ def _identity(path):
     return {p.relative_to(path): stat_key(p) for p in (path, *path.rglob('*'))}
 
 
-def publish(path: Path, normalizer_name: str | None, operation: str, job_id: str, build) -> None:
+def publish(path: Path, normalizer_name: str | None, operation: str, job_id: str, build,
+            *, variant=None, precommit=None) -> None:
+    outputs = _outputs(path, normalizer_name, operation, variant)
     parent = _identity(path)
     check(path, normalizer_name, operation)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,7 +213,6 @@ def publish(path: Path, normalizer_name: str | None, operation: str, job_id: str
     candidate = history / path.name
     candidate.mkdir()
     inputs = _STAGES[:_INPUTS[operation]]
-    outputs = _STAGES[:_OUTPUTS[operation]]
     original = _verified(path, normalizer_name)
     stages = {}
     for stage in inputs:
@@ -229,6 +241,8 @@ def publish(path: Path, normalizer_name: str | None, operation: str, job_id: str
         stages[stage] = previous = actual
     evidence = dict(version=1, dataset=path.name, normalizer=normalizer_name,
                     job_id=job_id, operation=operation, stages=stages)
+    if variant is not None:
+        evidence['variant'] = variant
     raw = json.dumps(evidence, sort_keys=True).encode()
     directory = candidate / _RECORD
     directory.mkdir()
@@ -238,6 +252,8 @@ def publish(path: Path, normalizer_name: str | None, operation: str, job_id: str
         with selection_guard(path, exclusive=True):
             if parent != _identity(path):
                 raise FileExistsError('Dataset selection changed during preparation.')
+            if precommit is not None:
+                precommit()
             if parent is None:
                 rename_noreplace(candidate, path)
             else:

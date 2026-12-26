@@ -29,13 +29,13 @@ def _finite(text):
     return number
 
 
-def parse_registry(text, name):
+def parse_registry(text, name, normalizer='ScoutDialogueNormalizer'):
     data = json.loads(text, object_pairs_hook=_unique, parse_float=_finite, parse_constant=_finite)
     if not isinstance(data, dict) or any(not k.strip() or not isinstance(v, dict) for k, v in data.items()):
         raise ValueError('Invalid registry')
     if name in data:
         entry = data[name]
-        if entry.get('normalizer') != 'ScoutDialogueNormalizer' or any(
+        if entry.get('normalizer') != normalizer or any(
                 entry.get(k) not in (None, '') for k in ('hf_path', 'local_path')):
             raise ValueError('Conflicting registration')
     return data
@@ -50,7 +50,7 @@ def _stat(path):
         return None
 
 
-def _registry(path, name):
+def _registry(path, name, normalizer='ScoutDialogueNormalizer'):
     try:
         info = _stat(path)
         if info is None:
@@ -58,7 +58,7 @@ def _registry(path, name):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError('Invalid registry path')
         raw = path.read_bytes()
-        return parse_registry(raw.decode('utf-8'), name), raw
+        return parse_registry(raw.decode('utf-8'), name, normalizer), raw
     except Exception:
         raise PreservationError(f'Cannot verify {path}; check registry JSON, permissions and registration.') from None
 

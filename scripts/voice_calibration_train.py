@@ -254,51 +254,14 @@ def filter_corpus(dataset, scored: list, top_pct: float = 0.40,
 
 # ── Training ──────────────────────────────────────────────────────────────────
 
-def prepare_dataset(filtered_dataset) -> str:
-    """
-    Save filtered corpus where the training pipeline can find it.
-    Returns the dataset name to pass to run_training().
-    """
-    dataset_name = "voice_calibration"
-    out_dir = PROJECT_ROOT / "data" / "datasets" / dataset_name
-
-    # Save raw as a DatasetDict so load_from_disk finds the expected layout
-    from datasets import DatasetDict
-    raw_dir = out_dir / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    DatasetDict({"train": filtered_dataset}).save_to_disk(str(raw_dir))
-
-    # Register in datasets.json
-    datasets_json = PROJECT_ROOT / "data" / "datasets" / "datasets.json"
-    try:
-        registry = json.loads(datasets_json.read_text())
-    except Exception:
-        registry = {}
-
-    registry[dataset_name] = {
-        "hf_path": None,
-        "normalizer": "TinyStoriesDialogueNormalizer",
-        "description": "Filtered tinystories_dialogue — high-quality Scout-register examples for Module 1 voice calibration",
-    }
-    datasets_json.write_text(json.dumps(registry, indent=2))
-
-    # Normalize and tokenize
-    print("Normalizing and tokenizing filtered corpus...")
-    from corpus.dataset_repository import DatasetRepository
-    repo = DatasetRepository()
-    repo.normalize_dataset(dataset_name)
-    repo.get_dataset(dataset_name).tokenize()
-
-    # Count tokens
-    tok = repo.get_dataset(dataset_name).get_tokenized()
-    total_toks = sum(len(r["tokens"]) for r in tok)
-    print(f"Filtered corpus: {len(filtered_dataset)} dialogues, ~{total_toks:,} tokens")
-
-    import config
-    blocks_per_epoch = total_toks // (config.BATCH_SIZE * config.BLOCK_SIZE)
-    print(f"~{blocks_per_epoch} steps/epoch at batch_size={config.BATCH_SIZE}, block_size={config.BLOCK_SIZE}")
-
-    return dataset_name
+def prepare_dataset(filtered_dataset, *, plan=None) -> str:
+    """Publish a verified version. Direct callers preflight the destination too."""
+    from corpus.calibration import Calibration, NAME
+    if plan is None:
+        plan = Calibration(PROJECT_ROOT / 'data/datasets')
+    plan.publish(filtered_dataset)
+    print(f'Verified calibration generation {plan.job_id}: {len(filtered_dataset)} dialogues')
+    return NAME
 
 
 def run_calibration_training(dataset_name: str, steps: int, lr: float, *, _owner=None):
@@ -387,7 +350,13 @@ def _calibrate(args, options, parser, owner):
     # Load raw corpus
     raw_path = PROJECT_ROOT / "data" / "datasets" / "tinystories_dialogue" / "raw" / "train"
     from datasets import load_from_disk
-    dataset = load_from_disk(str(raw_path))
+    plan = None
+    if args.dry_run:
+        dataset = load_from_disk(str(raw_path))
+    else:
+        from corpus.calibration import Calibration
+        plan = Calibration(PROJECT_ROOT / 'data/datasets', source=raw_path)
+        dataset = plan.rows
     print(f"Loaded {len(dataset)} dialogues from tinystories_dialogue")
 
     try:
@@ -408,10 +377,11 @@ def _calibrate(args, options, parser, owner):
         return
 
     # Prepare dataset for training pipeline
-    dataset_name = prepare_dataset(filtered)
-
-    # Train
-    run_calibration_training(dataset_name, args.steps, args.lr, _owner=owner)
+    dataset_name = prepare_dataset(filtered, plan=plan)
+    if dataset_name != plan.path.name:
+        raise ValueError('Calibration dataset name changed. Verify the selected version before training.')
+    with plan.pin():
+        run_calibration_training(dataset_name, args.steps, args.lr, _owner=owner)
 
 
 if __name__ == "__main__":

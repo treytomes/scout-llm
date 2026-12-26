@@ -57,6 +57,14 @@ Locks and latest job records are outside the dataset in `data/datasets/.preparat
 
 Offline dataset card checks (Node built-ins only): `node --test tests/dataset-card.test.mjs`. These run separately from Python coverage.
 
+### Voice calibration publication
+
+`voice_calibration_train.py` intentionally **replaces**, rather than appends to, `voice_calibration`. Non-dry runs require the verified active Phase 1 checkpoint and checkpoint writer ownership before reading the corpus or scoring. The source `tinystories_dialogue/raw/train` and filtered input must contain only a `text` column of nonblank strings. Check the original source, the target registration (`TinyStoriesDialogueNormalizer`, no external source), and prior outputs before retrying a refusal. Do not remove unknown splits, links or evidence to force a retry.
+
+`--dry-run` may score and update the cache but never prepares data or trains. The CLI requires at least 50 retained examples to prepare. Existing score eligibility is unchanged; a later failure does not roll back scores. A missing registry entry is installed first. An interruption can leave a registered name with no prepared data: verify the source and registry, then retry explicitly.
+
+Calibration uses one local `download` job (no remote fetch) with generation evidence `variant: calibration-v1`. Only this variant requires **raw, normalized and tokenized** stages together. Ordinary downloads still publish raw and normalized only. Before selection the candidate is reopened and checked against the ordered filtered input; changes to the source, prior target or registry stop publication. Earlier selections and private candidates consume space in `.history-*`. A verified commit may survive an interrupted status update. Refresh status and compare the reported job ID with the selected generation before deciding what to do; never automatically replay training. If the selected ID or trainer path changes, calibration refuses to train. Keep the earlier checkpoint and consult training progress before any manual restart.
+
 ## Dataset-specific choices
 
 ### TinyStories and synthetic dialogue
