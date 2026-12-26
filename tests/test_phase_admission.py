@@ -107,9 +107,20 @@ def test_calibration_refusal(tiny, tmp_path, monkeypatch, capsys, state, reason)
 
 def stub_scoring(mp, root):
     mp.setattr(calibration, 'SCORES_CACHE', root / 'scores.json')
-    mp.setattr(datasets, 'load_from_disk', lambda _: [{'text': '[Scout] I wonder.'}])
-    mp.setattr(calibration, 'filter_corpus', lambda *a, **kw: ['example'] * 50)
-    mp.setattr(calibration, 'prepare_dataset', lambda _: 'fixture')
+    from types import SimpleNamespace
+    from corpus.models import dataset as library
+    from corpus.dataset_repository import DatasetRepository
+    project = root.with_name(root.name + '-calibration')
+    data = project / 'data/datasets'
+    data.mkdir(parents=True)
+    mp.setattr(calibration, 'PROJECT_ROOT', project)
+    mp.setattr(library.Dataset, '_root', data)
+    mp.setattr(DatasetRepository, '_dataset_file', data / 'datasets.json')
+    tokenizer = SimpleNamespace(encode=lambda text, **kw: list(text.encode()))
+    mp.setattr(library, 'load_tokenizer', lambda: tokenizer)
+    datasets.Dataset.from_dict({'text': ['[Scout] I wonder.']}).save_to_disk(
+        data / 'tinystories_dialogue/raw/train')
+    mp.setattr(calibration, 'filter_corpus', lambda *a, **kw: datasets.Dataset.from_dict({'text': ['example'] * 50}))
 
 
 def test_dry_run_scores_without_checkpoint(tiny, tmp_path, monkeypatch):
@@ -129,11 +140,14 @@ def test_late_phase_change(tiny, tmp_path, monkeypatch, capsys):
     other.mkdir()
     before = {}
 
-    def switch(_):
+    prepare = calibration.prepare_dataset
+
+    def switch(*args, **kwargs):
+        name = prepare(*args, **kwargs)
         monkeypatch.setattr(config, 'CHECKPOINT_DIR', other)
         before.update(inventory(tmp_path))
         forbid_training(monkeypatch)
-        return 'fixture'
+        return name
 
     monkeypatch.setattr(calibration, 'prepare_dataset', switch)
     with pytest.raises(SystemExit) as exc:
