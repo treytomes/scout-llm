@@ -98,9 +98,17 @@ class _Lease:
                             None if success else 'Preparation failed. Check dataset inputs and retry.')
 
 
+def check_append_scope(path: Path, normalizer_name: str | None) -> None:
+    if (path.name not in ('scout_dialogue', 'scout_dialogue_friction')
+            or normalizer_name != 'ScoutDialogueNormalizer'):
+        raise ValueError('Append requires an original Scout dialogue dataset.')
+
+
 def reserve(path: Path, normalizer_name: str | None, operation: str, preflight: Callable[[], None]) -> _Lease:
     """Admit one top-level operation; the launching thread can hand off the lease."""
-    if operation not in ('download', 'normalize', 'tokenize', 'delete'):
+    if operation == 'append':
+        check_append_scope(path, normalizer_name)
+    elif operation not in ('download', 'normalize', 'tokenize', 'delete'):
         raise ValueError('Unknown dataset operation.')
     base = _sidecar(path)
     handle = _writer(base)

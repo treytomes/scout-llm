@@ -64,8 +64,9 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
+sys.path.insert(0, str(PROJECT_ROOT / "src/server"))
 
-from server.corpus.generator_store import GeneratorStore, PreservationError, load_existing
+from corpus.generator_store import GeneratorStore, PreservationError, load_existing
 from server.ai_clients.ollama_client import OllamaClient, OllamaError, add_ollama_args, resolve_options
 
 DATASET_NAME = "scout_dialogue_friction"
@@ -380,6 +381,8 @@ def _generate():
     print(f"  Total in dataset:   {len(rows) if not args.dry_run else 'n/a (dry run)'}")
     print(f"  Failed validation:  {failed}")
 
+    if store is not None and store.managed is not None:
+        return  # Never suggest training directly on a raw-only append.
     if not args.dry_run and rows:
         print()
         print("Next steps:")

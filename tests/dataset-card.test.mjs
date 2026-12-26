@@ -294,3 +294,47 @@ test('POST network loss never repeats the write; refresh finds the admitted job'
   await (await b.poll()).reply(status('tokenize', 'complete', ready)); b.stopped();
   assert.equal(b.writes(), 1);
 });
+
+for (const outcome of ['complete', 'failed', 'replaced']) {
+  test(`reload tracks external append: ${outcome} without web mutation`, async () => {
+    const b = browser();
+    assert.equal(b.el('append'), undefined);
+    await b.last().reply(status('append', 'starting', ready));
+    b.locked();
+    assert.equal(b.text(), 'append: starting');
+    await (await b.poll()).reply(status('append', 'running', ready));
+    b.locked();
+    assert.equal(b.text(), 'append: running');
+    assert.equal(b.card.progressEl.value, 0);
+
+    const terminal = outcome === 'failed' ? status('append', 'failed', ready)
+      : status('append', 'complete', raw);
+    if (outcome === 'replaced') terminal.job_id = 'B';
+    await (await b.poll()).reply(terminal);
+    b.stopped();
+    assert.equal(b.writes(), 0);
+    if (outcome === 'replaced') {
+      b.locked();
+      assert.match(b.text(), /Job changed.*Refresh status/);
+      assert.equal(b.el('refresh').hidden, false);
+      return;
+    }
+    assert.equal(b.el('preview').disabled, false);
+    assert.equal(b.el('delete').disabled, false);
+    assert.equal(b.el('tokenize').style.display, 'none');
+    if (outcome === 'failed') {
+      assert.equal(b.text(), 'append failed: Check disk space');
+      assert.match(b.el('pipeline-status').textContent, /raw ✓.*normalized ✓.*tokenized ✓/);
+      assert.equal(b.el('renormalize').disabled, false);
+      assert.notEqual(b.el('renormalize').style.display, 'none');
+      assert.equal(b.card.progressEl.value, 0);
+    } else {
+      assert.match(b.text(), /append complete.*needs normalization/);
+      assert.match(b.el('pipeline-status').textContent, /raw ✓.*normalized ✗.*tokenized ✗/);
+      assert.equal(b.el('normalize').disabled, false);
+      assert.notEqual(b.el('normalize').style.display, 'none');
+      assert.equal(b.el('renormalize').style.display, 'none');
+      assert.equal(b.card.progressEl.value, 100);
+    }
+  });
+}
