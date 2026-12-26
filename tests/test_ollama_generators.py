@@ -89,24 +89,34 @@ def test_dry_run_generates_without_saving(generator, tmp_path, capsys):
     assert not list(tmp_path.iterdir())
 
 
+def verified_story(g, directory, story):
+    policy = g.provenance.Policy('fixture', g.SYSTEM_PROMPT, g.USER_PROMPT_TEMPLATE,
+                                 (0.7, 0.85, 1.0), (0.3, 0.4, 0.3), 2000)
+    body = DIALOGUE.replace('She shared.', 'Previous answer.')
+    g.provenance.publish(directory, 0, story, policy, None, 0.85, body, lambda: story)
+    return '# temperature=0.85\n\n' + body
+
+
 @pytest.mark.parametrize('generator', ['tinystories'], indirect=True)
 def test_story_skip_and_override(generator, tmp_path):
     g = generator
     first = tmp_path / 'dialogue_00000.txt'
-    first.write_text('existing')
+    original = verified_story(g, tmp_path, 'first')
     g.random.choices = Mock(return_value=[0.85])
     g.main()
     g.random.choices.assert_called_once_with((0.7, 0.85, 1.0), weights=(0.3, 0.4, 0.3))
     chat = g.OllamaClient.return_value.chat
     chat.assert_called_once_with(g.SYSTEM_PROMPT, g.USER_PROMPT_TEMPLATE.format(story='second'), 0.85, 2000)
-    assert first.read_text() == 'existing'
+    assert first.read_text() == original
     expected = '# temperature=0.85\n\n' + DIALOGUE
     assert (tmp_path / 'dialogue_00001.txt').read_text() == expected
     sys.argv.append('--no-skip')
     g.main()
     assert chat.call_count == 3
     assert first.read_text() == expected
-    assert len(list(tmp_path.iterdir())) == 2
+    assert len(list(tmp_path.glob('dialogue_*.txt'))) == 2
+    assert len(list(tmp_path.glob('*.provenance.json'))) == 2
+    assert original in [p.read_text() for p in (tmp_path / '.dialogue-backups').rglob('*.txt')]
 
 
 def test_failed_generation_never_saves(generator, tmp_path, capsys):
@@ -123,17 +133,24 @@ def test_failed_generation_never_saves(generator, tmp_path, capsys):
         sys.argv[sys.argv.index('-n') + 1] = str(len(results))
         g.load_from_disk.return_value = [{'chunk': 'story'}] * len(results)
         sys.argv.append('--no-skip')
-        (tmp_path / 'dialogue_00000.txt').write_text('original')
+        original = verified_story(g, tmp_path, 'story')
+        evidence = (tmp_path / 'dialogue_00000.provenance.json').read_bytes()
     g.main()
     assert g.OllamaClient.return_value.chat.call_count == len(results)
     output = capsys.readouterr().out
-    for message in errors:
-        assert message in output
+    if hasattr(g, 'OUTPUT_DIR'):
+        for message in errors:
+            assert message in output
+    else:
+        assert output.count('teacher request failed') == len(errors)
+        assert all(message not in output for message in errors)
     if hasattr(g, 'OUTPUT_DIR'):
         g.save_dataset.assert_not_called()
         assert not g.DATASETS_JSON.exists()
     else:
-        assert [p.read_text() for p in tmp_path.iterdir()] == ['original']
+        assert [p.read_text() for p in tmp_path.glob('dialogue_*.txt')] == [original]
+        assert (tmp_path / 'dialogue_00000.provenance.json').read_bytes() == evidence
+        assert len(list(tmp_path.glob('*.provenance.json'))) == 1
 
 
 def test_chat_prompt(generator):
