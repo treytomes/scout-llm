@@ -13,7 +13,7 @@ from tempfile import mkdtemp
 
 import datasets as hf
 
-from . import reflective_stages
+from . import generator_identity, reflective_stages
 from .bounded import MAX_RAW_BYTES, check_text, rename_noreplace
 from .models.packed_chunk_dataset import reflective_source
 from .preparation import check_append_scope, selection_guard
@@ -84,6 +84,10 @@ def _raw(row, name, reflective):
 def _stage(path, stage, name, previous):
     folder = path / stage
     digest = tree_digest(folder)  # includes shard order, state, schema and manifests; rejects links
+    if (stage == 'raw' and path.name in ('scout_dialogue', 'scout_dialogue_friction')
+            and any(os.path.lexists(root / generator_identity.FILE) for root in (folder, folder / 'train'))):
+        from .generator_store import _rows
+        _rows(folder)  # strict generator inventory and evidence, including legacy selections
     data = hf.load_from_disk(folder, keep_in_memory=False)
     _require(isinstance(data, (hf.Dataset, hf.DatasetDict)))
     splits = {'train': data} if isinstance(data, hf.Dataset) else data
@@ -244,16 +248,18 @@ def _identity(path):
 
 
 def publish(path: Path, normalizer_name: str | None, operation: str, job_id: str, build,
-            *, variant=None, precommit=None, append_parent=None, append_digest=None) -> None:
+            *, variant=None, precommit=None, append_parent=None, append_digest=None, append_plan=None) -> None:
     outputs = _outputs(path, normalizer_name, operation, variant)
     parent = _identity(path)
     if operation == 'append':
-        from .generator_store import _rows
+        from .generator_store import _selection
         _require(verified_parent(path, normalizer_name) == append_parent != job_id)
         _require(isinstance(job_id, str) and job_id)
-        prior = _rows(path / 'raw')
+        prior, bindings = _selection(path / 'raw', plan=append_plan)
+        # A #62 parent is nonempty. Only legacy unbound→unbound append may omit the plan.
+        _require(bool(bindings) == (append_plan is not None))
     else:
-        _require(append_parent is None and append_digest is None)
+        _require(append_parent is None and append_digest is None and append_plan is None)
         check(path, normalizer_name, operation)
     path.parent.mkdir(parents=True, exist_ok=True)
     history = Path(mkdtemp(prefix='.history-', dir=path.parent))
@@ -289,7 +295,8 @@ def publish(path: Path, normalizer_name: str | None, operation: str, job_id: str
     evidence = dict(version=1, dataset=path.name, normalizer=normalizer_name,
                     job_id=job_id, operation=operation, stages=stages)
     if operation == 'append':
-        rows = _rows(candidate / 'raw', staged=True)
+        rows, proposed = _selection(candidate / 'raw', staged=True, plan=append_plan)
+        _require(generator_identity.canonical(proposed[:len(prior)]) == generator_identity.canonical(bindings))
         _require(len(rows) > len(prior) and rows[:len(prior)] == prior)
         _require(ordered_digest(rows) == append_digest)
         evidence.update(parent_id=append_parent, ordered_digest=append_digest)

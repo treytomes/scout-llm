@@ -12,7 +12,7 @@ from corpus.dataset_repository import DatasetRepository
 from corpus.local_files import tree_digest
 from corpus.models import dataset as library
 from routes import datasets as api
-from tests.test_ollama_generators import generator, NORMALIZED, DIALOGUE
+from tests.test_ollama_generators import generator, NORMALIZED, DIALOGUE, bind_fixture
 
 pytestmark = pytest.mark.parametrize('generator', ['scout', 'friction'], indirect=True)
 NORMALIZER = 'ScoutDialogueNormalizer'
@@ -41,7 +41,10 @@ def managed(generator, tmp_path, monkeypatch):
     monkeypatch.setattr(library.Dataset, '_root', tmp_path)
     monkeypatch.setattr(library, 'load_tokenizer', lambda: SimpleNamespace(
         encode=lambda text, add_special_tokens: list(text.encode())))
-    generations.publish(path, NORMALIZER, 'download', 'parent', original)
+    def bound(stage):
+        original(stage)
+        bind_fixture(generator, [{'text': TEXT}] * 2, stage / 'raw')
+    generations.publish(path, NORMALIZER, 'download', 'parent', bound)
     target(3)
     return path
 
@@ -191,3 +194,26 @@ def test_lost_success_record(generator, managed, monkeypatch, capsys):
     generator.main()
     assert generator.OllamaClient.return_value.chat.call_count == 1
     assert record(managed)['job_id'] == job['job_id']
+
+
+def test_missing_managed_slot_retries_after_preparation(generator, managed):
+    path = managed / 'raw/generator-provenance.json'
+    old = json.loads(path.read_text())['bindings']
+    chat = generator.OllamaClient.return_value.chat
+    chat.side_effect = [DIALOGUE, '', DIALOGUE, DIALOGUE]
+    target(5)
+    generator.main()
+    first = json.loads(path.read_text())['bindings']
+    assert first[:2] == old and len(first) == 4
+    repo = DatasetRepository()
+    repo.normalize_dataset(managed.name)
+    repo.get_dataset(managed.name).tokenize()
+    assert json.loads(path.read_text())['bindings'] == first
+    generator.main()
+    assert chat.call_count == 4 and chat.call_args_list[3] == chat.call_args_list[1]
+    final = json.loads(path.read_text())['bindings']
+    assert len(final) == 5 and final[:4] == first
+    assert repo.get_dataset(managed.name).readiness() == (True, False, False)
+    before = tree_digest(managed)
+    generator.main()
+    assert chat.call_count == 4 and tree_digest(managed) == before

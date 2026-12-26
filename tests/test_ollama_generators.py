@@ -40,10 +40,20 @@ def generator(request, monkeypatch, tmp_path):
     return module
 
 
+def bind_fixture(g, rows, raw=None):
+    """Bind known synthetic successes, never infer slots for real legacy data."""
+    from corpus.generator_identity import binding, planned, write_evidence
+    plan = g.generation_plan('fixture', 42, 0.61)
+    bindings = [binding(plan, slot, i, rows[i]['text'])
+                for i, slot in enumerate(planned(plan, len(rows)))]
+    write_evidence(raw or g.OUTPUT_DIR, rows, plan, bindings)
+
+
 @pytest.mark.parametrize('generator', ['scout', 'friction'], indirect=True)
 def test_dataset_resume_checkpoint_registration(generator):
     g = generator
     g.save_dataset([{'text': 'original'}], g.OUTPUT_DIR)
+    bind_fixture(g, [{'text': 'original'}])
     g.DATASETS_JSON.write_text('{"other": {}}')
     g.save_dataset = Mock(wraps=g.save_dataset)
     sys.argv[sys.argv.index('-n') + 1] = '12'
@@ -107,6 +117,7 @@ def test_failed_generation_never_saves(generator, tmp_path, capsys):
     if hasattr(g, 'OUTPUT_DIR'):
         sys.argv[sys.argv.index('-n') + 1] = str(len(results) + 1)  # one prior row
         g.save_dataset([{'text': 'original'}], g.OUTPUT_DIR)
+        bind_fixture(g, [{'text': 'original'}])
         g.save_dataset = Mock()
     else:
         sys.argv[sys.argv.index('-n') + 1] = str(len(results))
