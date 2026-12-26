@@ -42,11 +42,10 @@ Usage:
 
     # Resume from where you left off:
     python scripts/generate_scout_dialogue.py --num 500 --model YOUR_MODEL
-    (already-generated rows are skipped by default)
+    (only verified completed prompt occurrences are skipped)
 """
 
 import argparse
-import random
 import re
 import sys
 import time
@@ -56,6 +55,7 @@ PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "src/server"))
 
+from corpus.generator_identity import make_plan, planned, binding
 from corpus.generator_store import GeneratorStore, PreservationError, load_existing
 from server.ai_clients.ollama_client import OllamaClient, OllamaError, add_ollama_args, resolve_options
 
@@ -185,13 +185,19 @@ SITUATION_SEEDS = [
 
 # ── Generation ────────────────────────────────────────────────────────────────
 
+REQUEST_TEMPLATE = 'Situation: {situation}\n\nGenerate the conversation now.'
+PREDICTION_LIMIT = 2000
+
+
+def generation_plan(model, seed, fixed):
+    return make_plan(DATASET_NAME, SITUATION_SEEDS, seed, SYSTEM_PROMPT, REQUEST_TEMPLATE,
+                     model, PREDICTION_LIMIT, [0.7, 0.85, 1.0], [0.25, 0.5, 0.25], fixed)
+
+
 def generate_dialogue(client, situation: str, temperature: float = 0.85) -> str | None:
-    user_prompt = f"""Situation: {situation}
-
-Generate the conversation now."""
-
+    user_prompt = REQUEST_TEMPLATE.format(situation=situation)
     try:
-        return client.chat(SYSTEM_PROMPT, user_prompt, temperature, 2000)
+        return client.chat(SYSTEM_PROMPT, user_prompt, temperature, PREDICTION_LIMIT)
     except OllamaError as e:
         print(f"  Generation error: {e}")
         return None
@@ -264,7 +270,8 @@ def _generate():
     except ValueError as exc:
         parser.error(str(exc))
 
-    random.seed(args.seed)
+    if args.num < 0:
+        parser.error("--num must be nonnegative")
     raw_dir = OUTPUT_DIR
 
     print(f"Scout dialogue generation")
@@ -274,35 +281,17 @@ def _generate():
     print(f"  Dry run:  {args.dry_run}")
     print()
 
-    store = None if args.dry_run else GeneratorStore(raw_dir, DATASETS_JSON, DATASET_NAME)
+    plan = generation_plan(options.model, args.seed, args.temperature)
+    store = None if args.dry_run else GeneratorStore(raw_dir, DATASETS_JSON, DATASET_NAME, plan=plan)
     client = OllamaClient(options)
-
-    # Load any already-generated rows so we can resume
-    existing = [] if args.dry_run else store.rows
-    already = len(existing)
-    if already:
-        print(f"  Resuming: {already} dialogues already saved, generating {args.num - already} more")
-        print()
-
-    # Cycle through situations — repeat if needed to reach target count
-    situations = SITUATION_SEEDS.copy()
-    random.shuffle(situations)
-    while len(situations) < args.num:
-        extra = SITUATION_SEEDS.copy()
-        random.shuffle(extra)
-        situations.extend(extra)
-    situations = situations[already:args.num]  # skip already-done slots
-
-    rows = list(existing)
-    generated = 0
-    failed = 0
-
-    for idx, situation in enumerate(situations):
-        temp = args.temperature if args.temperature is not None else random.choices(
-            [0.7, 0.85, 1.0], weights=[0.25, 0.5, 0.25]
-        )[0]
-
-        global_idx = already + idx + 1
+    rows = [] if store is None else list(store.rows)
+    completed = set() if store is None else {(v['cycle'], v['index']) for v in store.bindings}
+    generated = failed = 0
+    for global_idx, slot in enumerate(planned(plan, args.num), start=1):
+        cycle, index, temp = slot
+        if (cycle, index) in completed:
+            continue
+        situation = SITUATION_SEEDS[index]
         print(f"[{global_idx}/{args.num}] {situation[:70]}...")
 
         dialogue = generate_dialogue(client, situation, temperature=temp)
@@ -325,6 +314,7 @@ def _generate():
             if generated >= args.num:
                 break
         else:
+            store.bindings.append(binding(plan, slot, len(rows), text))
             rows.append({"text": text})
             generated += 1
             # Save incrementally every 10 dialogues so progress survives interruption
@@ -340,7 +330,7 @@ def _generate():
     # Final save
     if not args.dry_run and generated:
         save_dataset(rows, raw_dir, store=store)
-    if not args.dry_run and rows and (generated or already >= args.num):
+    if not args.dry_run and rows and (generated or not failed):
         register_dataset(store)
 
     print()

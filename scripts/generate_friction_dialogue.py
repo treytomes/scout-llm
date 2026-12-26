@@ -53,11 +53,10 @@ Usage:
 
     # Resume from a prior run:
     python scripts/generate_friction_dialogue.py --num 75 --model YOUR_MODEL
-    (already-generated rows are loaded and skipped)
+    (only verified completed prompt occurrences are skipped)
 """
 
 import argparse
-import random
 import sys
 import time
 from pathlib import Path
@@ -66,6 +65,7 @@ PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "src/server"))
 
+from corpus.generator_identity import make_plan, planned, binding
 from corpus.generator_store import GeneratorStore, PreservationError, load_existing
 from server.ai_clients.ollama_client import OllamaClient, OllamaError, add_ollama_args, resolve_options
 
@@ -214,12 +214,19 @@ FRICTION_SEEDS = [
 
 # ── Generation ─────────────────────────────────────────────────────────────────
 
-def generate_dialogue(client, situation: str, temperature: float = 0.85) -> str | None:
-    user_prompt = f"""Situation: {situation}
+REQUEST_TEMPLATE = 'Situation: {situation}\n\nGenerate the conversation now.'
+PREDICTION_LIMIT = 2000
 
-Generate the conversation now."""
+
+def generation_plan(model, seed, fixed):
+    return make_plan(DATASET_NAME, FRICTION_SEEDS, seed, SYSTEM_PROMPT, REQUEST_TEMPLATE,
+                     model, PREDICTION_LIMIT, [0.75, 0.85, 0.95], [0.3, 0.5, 0.2], fixed)
+
+
+def generate_dialogue(client, situation: str, temperature: float = 0.85) -> str | None:
+    user_prompt = REQUEST_TEMPLATE.format(situation=situation)
     try:
-        return client.chat(SYSTEM_PROMPT, user_prompt, temperature, 2000)
+        return client.chat(SYSTEM_PROMPT, user_prompt, temperature, PREDICTION_LIMIT)
     except OllamaError as e:
         print(f"  Generation error: {e}")
         return None
@@ -296,7 +303,8 @@ def _generate():
     except ValueError as exc:
         parser.error(str(exc))
 
-    random.seed(args.seed)
+    if args.num < 0:
+        parser.error("--num must be nonnegative")
     raw_dir = OUTPUT_DIR
 
     print("Scout friction dialogue generation")
@@ -307,36 +315,17 @@ def _generate():
     print(f"  Purpose:  Identity anchoring under mild conversational pressure")
     print()
 
-    store = None if args.dry_run else GeneratorStore(raw_dir, DATASETS_JSON, DATASET_NAME)
+    plan = generation_plan(options.model, args.seed, args.temperature)
+    store = None if args.dry_run else GeneratorStore(raw_dir, DATASETS_JSON, DATASET_NAME, plan=plan)
     client = OllamaClient(options)
-
-    existing = [] if args.dry_run else store.rows
-    already = len(existing)
-    if already:
-        print(f"  Resuming: {already} dialogues already saved, generating {args.num - already} more")
-        print()
-
-    # Cycle through seeds to reach target count
-    seeds = FRICTION_SEEDS.copy()
-    random.shuffle(seeds)
-    while len(seeds) < args.num:
-        extra = FRICTION_SEEDS.copy()
-        random.shuffle(extra)
-        seeds.extend(extra)
-    seeds = seeds[already:args.num]
-
-    rows = list(existing)
-    generated = 0
-    failed = 0
-
-    for idx, situation in enumerate(seeds):
-        # Friction dialogues: slightly lower temperature range — Scout's register
-        # should stay grounded, not adventurous, under pressure.
-        temp = args.temperature if args.temperature is not None else random.choices(
-            [0.75, 0.85, 0.95], weights=[0.3, 0.5, 0.2]
-        )[0]
-
-        global_idx = already + idx + 1
+    rows = [] if store is None else list(store.rows)
+    completed = set() if store is None else {(v['cycle'], v['index']) for v in store.bindings}
+    generated = failed = 0
+    for global_idx, slot in enumerate(planned(plan, args.num), start=1):
+        cycle, index, temp = slot
+        if (cycle, index) in completed:
+            continue
+        situation = FRICTION_SEEDS[index]
         print(f"[{global_idx}/{args.num}] {situation[:70]}...")
 
         dialogue = generate_dialogue(client, situation, temperature=temp)
@@ -359,6 +348,7 @@ def _generate():
             if generated >= args.num:
                 break
         else:
+            store.bindings.append(binding(plan, slot, len(rows), text))
             rows.append({"text": text})
             generated += 1
             if generated % 10 == 0:
@@ -372,7 +362,7 @@ def _generate():
 
     if not args.dry_run and generated:
         save_dataset(rows, raw_dir, store=store)
-    if not args.dry_run and rows and (generated or already >= args.num):
+    if not args.dry_run and rows and (generated or not failed):
         register_dataset(store)
 
     print()

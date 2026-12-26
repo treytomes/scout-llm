@@ -1,8 +1,8 @@
 """Checkpoint an original dialogue generator without modifying prior generations."""
-import datasets as hf
 
 from . import generations, preparation
-from .generator_store import PreservationError, _registry, _rows, _stat
+from .generator_identity import canonical
+from .generator_store import PreservationError, _registry, _selection, _stage_raw, _stat
 from .local_files import tree_digest
 
 
@@ -26,7 +26,8 @@ def growth(prior, proposed):
 
 
 class ManagedDialogue:
-    def __init__(self, raw, registry, name, registry_bytes):
+    def __init__(self, raw, registry, name, registry_bytes, *, plan=None):
+        self.plan = plan
         self.path = raw.parent
         self.registry = registry
         self.registry_bytes = registry_bytes
@@ -39,7 +40,8 @@ class ManagedDialogue:
             with preparation.selection_guard(self.path):
                 self._select()
         except Exception:
-            raise PreservationError(f'Cannot verify managed original {raw}; check registration, stages and source layout.') from None
+            raise PreservationError(f'Cannot verify managed original {raw}; check registration, stages and evidence. '
+                                    'Use a clean separate workspace or restore a matching verified backup.') from None
 
     def _registration(self):
         entries, content = _registry(self.registry, self.name)
@@ -48,19 +50,23 @@ class ManagedDialogue:
 
     def _select(self):
         self.parent = generations.verified_parent(self.path, NORMALIZER)
-        self.rows = _rows(self.path / 'raw')
+        self.rows, self.bindings = _selection(self.path / 'raw', plan=self.plan)
         self.identity = tree_digest(self.path)
 
     def check(self):
         self._registration()
         if (generations.verified_parent(self.path, NORMALIZER) != self.parent
-                or tree_digest(self.path) != self.identity or _rows(self.path / 'raw') != self.rows):
+                or tree_digest(self.path) != self.identity
+                or _selection(self.path / 'raw', plan=self.plan) != (self.rows, self.bindings)):
             raise ValueError('Prior selection changed')
 
-    def save(self, rows):
-        lease = None
+    def save(self, rows, bindings):
         try:
+            if canonical(bindings[:len(self.rows)]) != canonical(self.bindings):
+                raise ValueError('Evidence prefix changed')
             if not growth(self.rows, rows):
+                if len(bindings) != len(self.bindings):
+                    raise ValueError('Unexpected bindings')
                 with preparation.selection_guard(self.path):
                     self.check()
                 return
@@ -71,19 +77,18 @@ class ManagedDialogue:
                 lease.running()
 
                 def build(stage):
-                    hf.DatasetDict(train=hf.Dataset.from_list(rows)).save_to_disk(stage / 'raw')
-                    if _rows(stage / 'raw', staged=True) != rows:
-                        raise ValueError('Staged rows changed')
+                    _stage_raw(stage / 'raw', rows, self.plan, bindings)
 
                 try:
                     generations.publish(self.path, NORMALIZER, 'append', lease.job_id, build,
                                         append_parent=self.parent, append_digest=expected,
-                                        precommit=self.check)
+                                        append_plan=self.plan, precommit=self.check)
                 except Exception:
                     if not generations.committed(self.path, NORMALIZER, lease.job_id):
                         raise
                 self._select()
-                if self.parent != lease.job_id or self.rows != rows or generations.ordered_digest(self.rows) != expected:
+                if (self.parent != lease.job_id or self.rows != rows or canonical(self.bindings) != canonical(bindings)
+                        or generations.ordered_digest(self.rows) != expected):
                     raise ValueError('Unexpected published checkpoint')
                 success = True
             finally:

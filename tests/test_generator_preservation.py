@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import datasets as hf
 import pytest
 
-from tests.test_ollama_generators import generator, NORMALIZED
+from tests.test_ollama_generators import generator, NORMALIZED, bind_fixture
 
 pytestmark = pytest.mark.parametrize('generator', ['scout', 'friction'], indirect=True)
 
@@ -85,6 +85,8 @@ def test_create_or_resume(generator, layout):
     if layout != 'first':
         hf.Dataset.from_dict({'text': [r['text'] for r in rows]},
                              features=hf.Features({'text': hf.Value('string')})).save_to_disk(g.OUTPUT_DIR, num_shards=1)
+    if rows:
+        bind_fixture(g, rows)
     if layout != 'first':
         g.DATASETS_JSON.write_text('{"other":{}}')
     g.main()
@@ -115,6 +117,7 @@ def test_complete_still_checks_registry(generator, tmp_path, capsys):
 def test_verify_staging(generator, mode, tmp_path, monkeypatch):
     g = generator
     hf.Dataset.from_dict({'text': ['prior']}).save_to_disk(g.OUTPUT_DIR)
+    bind_fixture(g, [{'text': 'prior'}])
     before = inventory(tmp_path)
     original = hf.DatasetDict.save_to_disk
     def bad_save(ds, path, **kwargs):
@@ -174,6 +177,7 @@ def test_registration_retry_without_regeneration(generator, monkeypatch, capsys)
 def test_change_while_staging(generator, target, monkeypatch):
     g = generator
     g.save_dataset([{'text': 'old'}], g.OUTPUT_DIR)
+    bind_fixture(g, [{'text': 'old'}])
     before = inventory(g.OUTPUT_DIR)
     g.DATASETS_JSON.write_text('{}')
     original = hf.DatasetDict.save_to_disk

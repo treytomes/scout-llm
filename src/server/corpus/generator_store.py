@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
 
+from . import generator_identity as evidence
 from .local_files import exchange, tree_digest
 
 
@@ -76,15 +77,16 @@ def _identity(path):
         raise PreservationError(f'Cannot verify {path}; use original raw-only data, not a linked, managed or prepared version.') from None
 
 
-def _rows(path, *, staged=False):
+def _selection(path, *, staged=False, plan=None):
     import datasets as hf
     # Reject layouts where HF would silently choose one representation over another.
     flat = (path / 'state.json').exists()
     if flat == (path / 'dataset_dict.json').exists() or (flat and staged):
         raise ValueError('Ambiguous layout')
     folder = path if flat else path / 'train'
+    sidecar = {evidence.FILE} if os.path.lexists(path / evidence.FILE) else set()
     if not flat:
-        if {p.name for p in path.iterdir()} != {'dataset_dict.json', 'train'}:
+        if {p.name for p in path.iterdir()} != {'dataset_dict.json', 'train', *sidecar}:
             raise ValueError('Unexpected split or file')
         if json.loads((path / 'dataset_dict.json').read_text(), object_pairs_hook=_unique)['splits'] != ['train']:
             raise ValueError('Expected train only')
@@ -92,7 +94,10 @@ def _rows(path, *, staged=False):
     files = [item['filename'] for item in state['_data_files']]
     if not files or len(set(files)) != len(files) or any(Path(f).name != f or not f.endswith('.arrow') for f in files):
         raise ValueError('Invalid shards')
-    if {p.name for p in folder.iterdir()} != {'state.json', 'dataset_info.json', *files}:
+    inventory = {'state.json', 'dataset_info.json', *files}
+    if flat:
+        inventory.update(sidecar)
+    if {p.name for p in folder.iterdir()} != inventory:
         raise ValueError('Unexpected raw inventory')
     data = hf.load_from_disk(str(path))
     if isinstance(data, hf.DatasetDict):
@@ -109,24 +114,47 @@ def _rows(path, *, staged=False):
         rows.append({'text': text})
     if len(rows) != len(data):
         raise ValueError('Incomplete iteration')
-    return rows
+    return rows, evidence.read_evidence(path, rows, plan)
+
+
+def _rows(path, *, staged=False):
+    return _selection(path, staged=staged)[0]
+
+
+def _stage_raw(stage, rows, plan, bindings):
+    import datasets as hf
+    hf.DatasetDict(train=hf.Dataset.from_list(rows)).save_to_disk(stage)
+    if plan is not None:
+        evidence.write_evidence(stage, rows, plan, bindings)
+    identity = _identity(stage)
+    actual, reopened = _selection(stage, staged=True, plan=plan)
+    if (actual != rows or evidence.canonical(reopened) != evidence.canonical(bindings)
+            or identity != _identity(stage)):
+        raise ValueError('Checkpoint verification failed')
+    return identity
+
+
+def _existing(path, plan):
+    before = _identity(path)
+    if before is None:
+        return [], []
+    try:
+        selection = _selection(path, plan=plan)
+        if before != _identity(path):
+            raise ValueError('Changed during load')
+        return selection
+    except Exception:
+        raise PreservationError(f'Cannot verify rows or generator evidence at {path}; use a clean separate '
+                                'workspace or restore a matching verified backup.') from None
 
 
 def load_existing(path):
-    before = _identity(path)
-    if before is None:
-        return []
-    try:
-        rows = _rows(path)
-        if before != _identity(path):
-            raise ValueError('Changed during load')
-        return rows
-    except Exception:
-        raise PreservationError(f'Cannot read {path}; verify original train/text data and permissions before retrying.') from None
+    return _existing(path, None)[0]
 
 
 class GeneratorStore:
-    def __init__(self, raw, registry, name):
+    def __init__(self, raw, registry, name, *, plan=None):
+        self.plan = plan
         self.raw, self.registry, self.name = raw, registry, name
         self.entries, self.registry_bytes = _registry(registry, name)
         self.managed = None
@@ -137,11 +165,12 @@ class GeneratorStore:
             raise PreservationError(f'Cannot verify {raw}; check the original path.') from None
         if marker is not None:
             from .managed_dialogue import ManagedDialogue
-            self.managed = ManagedDialogue(raw, registry, name, self.registry_bytes)
-            self.rows = list(self.managed.rows)
+            self.managed = ManagedDialogue(raw, registry, name, self.registry_bytes, plan=plan)
+            self.rows = [dict(row) for row in self.managed.rows]
+            self.bindings = [dict(binding) for binding in self.managed.bindings]
             return
         self.identity = _identity(raw)
-        self.rows = load_existing(raw)
+        self.rows, self.bindings = _existing(raw, plan)
         self._check()
 
     def _check(self):
@@ -152,22 +181,26 @@ class GeneratorStore:
 
     def save(self, rows):
         if self.managed is not None:
-            self.managed.save(rows)
-            self.rows = list(self.managed.rows)
+            self.managed.save(rows, self.bindings)
+            self.rows = [dict(row) for row in self.managed.rows]
             return
-        import datasets as hf
         from .bounded import rename_noreplace
         self._check()
-        if not rows or rows[:len(self.rows)] != self.rows:
-            raise PreservationError(f'Checkpoint would discard existing rows at {self.raw}.')
         try:
+            prior, bindings = _existing(self.raw, self.plan)
+            if (rows[:len(prior)] != prior
+                    or evidence.canonical(self.bindings[:len(prior)]) != evidence.canonical(bindings)):
+                raise ValueError('Checkpoint prefix changed')
+            if len(rows) == len(prior):
+                if len(self.bindings) != len(bindings):
+                    raise ValueError('Unexpected bindings')
+                return
+            if self.plan is None and os.path.lexists(self.raw / evidence.FILE):
+                raise ValueError('Cannot discard generator evidence')
             self.raw.parent.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(dir=self.raw.parent, prefix='.checkpoint-') as tmp:
                 stage = Path(tmp) / 'raw'
-                hf.DatasetDict(train=hf.Dataset.from_list(rows)).save_to_disk(str(stage))
-                identity = _identity(stage)
-                if _rows(stage, staged=True) != rows or identity != _identity(stage):
-                    raise ValueError('Checkpoint verification failed')
+                identity = _stage_raw(stage, rows, self.plan, self.bindings)
                 self._check()
                 if self.identity is None:
                     rename_noreplace(stage, self.raw)
@@ -184,7 +217,7 @@ class GeneratorStore:
     def register(self, entry):
         if self.managed is not None:
             # Registration was required at admission. Recheck even on a complete rerun.
-            self.managed.save(self.rows)
+            self.managed.save(self.rows, self.bindings)
             return False
         from .bounded import rename_noreplace
         try:
