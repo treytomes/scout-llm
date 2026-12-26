@@ -33,6 +33,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "src" / "server"))
 
+from corpus.score_identity import fingerprint, text_digest, identity_matches
+from corpus.score_cache import ScoreCache
 from server.ai_clients.ollama_client import OllamaClient, OllamaError, add_ollama_args, resolve_options
 
 # ── Voice document ─────────────────────────────────────────────────────────────
@@ -79,6 +81,14 @@ SCORING_USER = """Dialogue to evaluate:
 Score this dialogue."""
 
 
+SCORING_OPTIONS = {'temperature': 0.1, 'num_predict': 100}
+PROMPT_LIMIT = 3000
+PARSER_VERSION = 1
+SCALE_VERSION = 1
+REGEX_VERSION = 1
+OLLAMA_VERSION = 1
+
+
 def _valid_score(score) -> bool:
     # JSON booleans are Python ints, but not scores. Bounds also exclude NaN/Inf.
     return type(score) in (int, float) and 1 <= score <= 10
@@ -88,8 +98,8 @@ def score_dialogue(client, dialogue: str, model: str | None) -> dict:
     if client is None:
         return {"score": _score_with_regex(dialogue), "reason": "regex", "provider": "regex"}
     try:
-        text = client.chat(SCORING_SYSTEM, SCORING_USER.format(dialogue=dialogue[:3000]),
-                           temperature=0.1, num_predict=100)
+        text = client.chat(SCORING_SYSTEM, SCORING_USER.format(dialogue=dialogue[:PROMPT_LIMIT]),
+                           **SCORING_OPTIONS)
         data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", text))
         if not isinstance(data, dict) or not _valid_score(data.get("score")):
             raise ValueError("expected a numeric score in [1, 10]")
@@ -132,8 +142,11 @@ _NOISE_RE = [re.compile(p, re.IGNORECASE) for p in [
 ]]
 
 
+_SCOUT_TURNS = re.compile(r'\[Scout\](.*?)(?=\[Trey\]|\Z)', re.DOTALL)
+
+
 def _score_with_regex(text: str) -> float:
-    scout_text = " ".join(re.findall(r'\[Scout\](.*?)(?=\[Trey\]|\Z)', text, re.DOTALL))
+    scout_text = " ".join(_SCOUT_TURNS.findall(text))
     chars = max(len(scout_text), 1)
     signal = sum(1 for p in _SIGNAL_RE if p.search(scout_text))
     noise  = sum(1 for p in _NOISE_RE  if p.search(scout_text))
@@ -149,62 +162,110 @@ def _score_with_regex(text: str) -> float:
 SCORES_CACHE = PROJECT_ROOT / "data" / "datasets" / "tinystories_dialogue" / "voice_scores.json"
 
 
-def load_score_cache() -> dict:
-    if SCORES_CACHE.exists():
-        return json.loads(SCORES_CACHE.read_text())
-    return {}
+def scorer_digest(provider, model):
+    # Bump implementation versions when behavior not represented in this data changes.
+    settings = dict(schema='voice-score-v1', provider=provider)
+    if provider == 'regex':
+        def rules(patterns):
+            return [(p.pattern, p.flags) for p in patterns]
+        settings.update(version=REGEX_VERSION, extraction=rules([_SCOUT_TURNS]),
+                        signal=rules(_SIGNAL_RE), noise=rules(_NOISE_RE))
+    elif provider == 'ollama' and isinstance(model, str) and model.strip():
+        settings.update(version=OLLAMA_VERSION, model=model, system=SCORING_SYSTEM,
+                        user=SCORING_USER, dialogue_limit=PROMPT_LIMIT, options=SCORING_OPTIONS,
+                        parser=PARSER_VERSION, scale=SCALE_VERSION)
+    else:
+        raise ValueError('Invalid scoring method')
+    return fingerprint(settings)
 
 
-def save_score_cache(scores: dict):
-    SCORES_CACHE.write_text(json.dumps(scores, indent=2))
+def load_score_cache():
+    return ScoreCache(SCORES_CACHE)
 
 
-# ── Corpus filtering ──────────────────────────────────────────────────────────
+def save_score_cache(snapshot, entries, check_input):
+    snapshot.publish(entries, check_input)
 
-def _cached_provider(entry, model: str | None) -> str | None:
-    if not isinstance(entry, dict) or not _valid_score(entry.get("score")):
+
+def _cached_provider(entry, model):
+    if not _valid_score(entry.get('score')):
         return None
-    if "provider" not in entry:
-        return "legacy/unknown"
-    if entry["provider"] == "regex":
-        return "regex"
-    if model and entry["provider"] == "ollama" and entry.get("model") == model:
-        return "ollama"
+    if entry['provider'] == 'regex':
+        return 'regex'
+    if model and entry['model'] == model:
+        return 'ollama'
     return None
 
 
 def score_corpus(dataset, options, regex_only: bool = False,
-                 use_cached: bool = True, verbose: bool = True) -> list[tuple[float, int, str]]:
-    """Score pending dialogues serially and return all rows sorted by descending score."""
-    # Even --no-cache must preserve rows outside the selected corpus.
-    cache = load_score_cache()
+                 use_cached: bool = True, verbose: bool = True, *, check_source=None) -> list[tuple[float, int, str]]:
+    """Resolve every conflict before scoring, even if earlier indices are missing."""
+    snapshot = load_score_cache()
+    cache = dict(snapshot.entries)
     model = None if regex_only else options.model
     reused = Counter()
-    pending = []
-    for i in range(len(dataset)):
-        provider = _cached_provider(cache.get(str(i)), model) if use_cached else None
-        if provider:
-            reused[provider] += 1
-        else:
-            pending.append(i)
+    pending, conflicts = [], []
+    texts = [text_digest(dataset[i]['text']) for i in range(len(dataset))]
+    methods = {}
 
+    def scorer(provider, recorded_model):
+        key = provider, recorded_model
+        if key not in methods:
+            methods[key] = scorer_digest(*key)
+        return methods[key]
+
+    def check_input():
+        if check_source:
+            check_source()
+        if (len(dataset) != len(texts)
+                or any(text_digest(dataset[i]['text']) != value for i, value in enumerate(texts))
+                or any(scorer_digest(*key) != value for key, value in methods.items())):
+            raise ValueError('Dialogue input or scoring method changed; verify before retrying.')
+
+    for i, expected in enumerate(texts):
+        key = str(i)
+        if use_cached and key in cache:
+            if not identity_matches(cache[key], expected, scorer):
+                conflicts.append(i)
+                continue
+            provider = _cached_provider(cache[key], model)
+            if provider:
+                reused[provider] += 1
+                continue
+        pending.append(i)
+    if conflicts:
+        raise ValueError(f'Score identity conflict: {len(conflicts)} affected indices {conflicts}. '
+                         'Verify the source and cache; use --no-cache only to explicitly rescore selected rows.')
+    if pending and not regex_only and not model:
+        raise ValueError('Uncached scoring requires --model or SCOUT_OLLAMA_MODEL; '
+                         'use --regex-only for local regex scoring instead.')
     if verbose:
-        print(f"Reusing {sum(reused.values())}/{len(dataset)} cached scores; {len(pending)} to score.")
+        print(f'Reusing {sum(reused.values())}/{len(dataset)} cached scores; {len(pending)} to score.')
         for provider, count in reused.items():
-            print(f"  {provider}: {count}")
-
+            print(f'  {provider}: {count}')
     if pending:
-        if not regex_only and not model:
-            raise ValueError("Uncached scoring requires --model or SCOUT_OLLAMA_MODEL; "
-                             "use --regex-only for local regex scoring instead.")
+        scorer('regex', None)  # also used by model fallback
+        if model:
+            scorer('ollama', model)
         client = None if regex_only else OllamaClient(options)
         for completed, i in enumerate(pending, start=1):
-            cache[str(i)] = score_dialogue(client, dataset[i]["text"], model)
+            text = dataset[i]['text']
+            if text_digest(text) != texts[i]:
+                raise ValueError(f'Dialogue input changed at index {i}; retry after verification.')
+            result = score_dialogue(client, text, model)
+            entry = dict(result, text_sha256=texts[i],
+                         scorer_sha256=scorer(result['provider'], result.get('model')))
+            if not identity_matches(entry, texts[i], scorer) or not _cached_provider(entry, model):
+                raise ValueError(f'Invalid new score at index {i}')
+            cache[str(i)] = entry
             if verbose and completed % 50 == 0:
-                print(f"  [{completed}/{len(pending)}] scored")
-        save_score_cache(cache)
+                print(f'  [{completed}/{len(pending)}] scored')
+        save_score_cache(snapshot, cache, check_input)
         if verbose:
-            print(f"  Saved {len(pending)} new scores to cache.")
+            print(f'  Saved {len(pending)} new scores to cache.')
+    else:
+        check_input()
+        snapshot.check()
 
     scored = []
     for i in range(len(dataset)):
@@ -320,9 +381,9 @@ def main():
     parser.add_argument("--use-cached-scores", action="store_true", default=True,
                         help="Use cached scores if available (default: True)")
     parser.add_argument("--no-cache", dest="use_cached_scores", action="store_false",
-                        help="Ignore cached scores, re-score everything")
+                        help="Explicitly rescore selected rows including identity conflicts; back up prior cache")
     parser.add_argument("--regex-only", action="store_true",
-                        help="Use only legacy/regex cache entries and regex scoring (no inference)")
+                        help="Reuse verified regex scores only and score locally (no inference)")
     parser.add_argument("--concurrency", type=int, choices=[1], default=1,
                         help="Scoring is serial; only 1 is supported")
     add_ollama_args(parser)
@@ -359,9 +420,21 @@ def _calibrate(args, options, parser, owner):
         dataset = plan.rows
     print(f"Loaded {len(dataset)} dialogues from tinystories_dialogue")
 
+    def check_source():
+        try:
+            if plan is not None:
+                plan.check()
+            else:
+                current = load_from_disk(str(raw_path))
+                if len(current) != len(dataset) or any(current[i]['text'] != dataset[i]['text']
+                                                       for i in range(len(dataset))):
+                    raise ValueError('Changed source')
+        except Exception:
+            raise ValueError('Calibration source changed or became unreadable. Verify inputs before retrying.') from None
+
     try:
         scored = score_corpus(dataset, options, regex_only=args.regex_only,
-                              use_cached=args.use_cached_scores)
+                              use_cached=args.use_cached_scores, check_source=check_source)
     except ValueError as exc:
         parser.error(str(exc))
     filtered = filter_corpus(dataset, scored, top_pct=args.top_pct,

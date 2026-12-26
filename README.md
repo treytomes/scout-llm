@@ -218,11 +218,21 @@ python scripts/voice_calibration_train.py --regex-only --dry-run
   training but can update `voice_scores.json`. Each row index maps to `score`
   and `reason`; new entries also record `provider` (`regex` or `ollama`), with
   `model` only for Ollama. Failed or invalid judgments visibly fall back to regex.
-  Both modes reuse finite scores in [1, 10] from regex or legacy entries (unknown
-  provenance). Only model mode reuses Ollama scores, and only for the exact model.
-  A complete eligible legacy/regex cache needs no model. Otherwise model mode
-  needs a model before scoring or writing. `--no-cache` rescores selected rows
-  without discarding unrelated rows; combine it with `--regex-only` to rescore offline.
+  Reuse requires the same index, exact dialogue bytes (`text_sha256`) and
+  verified scoring method (`scorer_sha256`). Scores must be finite and in [1, 10].
+  Verified regex results work in either mode. A verified Ollama score is eligible
+  only for its recorded model in model mode. A different requested model or
+  regex-only mode makes that verified model score pending, not a conflict.
+  A complete eligible regex cache needs no client. Model mode requires a model
+  before any pending work. Missing indices are scored normally.
+
+  **Older caches:** unbound scores, changed texts and changed scoring methods stop
+  the run before scoring, even when all indices have scores. Check the reported
+  indices and original source order. Restore a matching verified pair or use
+  `--no-cache` only if you intend to rescore **every selected row**, including
+  valid hits. Combine with `--regex-only` for local scoring without inference.
+  Dry runs can still replace scores. Unselected entries are preserved. See
+  [score recovery](docs/Training_Corpus_and_Stages.md#voice-score-cache-recovery).
 - **Conversation:** run `python src/conversation/claude_speaker.py --log PATH`
   alongside `python src/conversation/conversation.py --log PATH` and the existing
   Scout speaker. `Claude` is the legacy participant label for log compatibility,
