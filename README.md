@@ -211,8 +211,11 @@ python scripts/voice_calibration_train.py --regex-only --dry-run
   column, `[Trey]`/`[Scout]` turns and EOS under `data/datasets/<name>/raw`.
 - **TinyStories:** requires local stories. It writes numbered text files with
   temperature comments under `data/corpus/tinystories_dialogue` by default.
-  Existing files are skipped unless you pass `--no-skip`. There is no dry run or
-  dataset registration. Failed or empty generations do not produce new dialogues.
+  Each numbered text file has a matching `.provenance.json` file. Only verified
+  matches are skipped. `--no-skip` backs up and regenerates verified pairs only;
+  it cannot overwrite legacy files or resolve a changed story. For conflicts,
+  [restore a matching pair or use a fresh directory](docs/Training_Corpus_and_Stages.md#numbered-tinystories-dialogues).
+  There is no dry run or registration. Failed generations do not replace dialogues.
 - **Voice calibration:** `--regex-only` replaces `--no-bedrock`. Omit it to use
   Ollama for missing scores. `--concurrency` accepts only `1`. Dry runs skip
   training but can update `voice_scores.json`. Each row index maps to `score`

@@ -81,6 +81,16 @@ Before replacement, original bytes are retained at `voice_scores.json.backups/<s
 
 `scripts/generate_scout_dialogue.py` and `generate_friction_dialogue.py` use a teacher prompt describing the intended voice, situation seeds, and [local Ollama calls](../README.md#local-ollama-workflows). A teacher system prompt shapes **training data**; that is different from imposing a persona system prompt on Scout at inference. Random seed 42 controls local selection, not guaranteed reproducibility of remote generation.
 
+#### Numbered TinyStories dialogues
+
+`src/generate_tinystories_dialogue.py` checks every selected position in the first N stories before requesting a dialogue or changing any output. For example, `dialogue_00000.txt` and `dialogue_00000.provenance.json` belong together. If both are absent, generation is pending. A matching pair is skipped without sampling another temperature. The evidence binds the zero-based position, exact story and output bytes, sampled temperature and transformation fingerprint. The latter includes the teacher name, rendered prompts, temperature policy, prediction limit and validation/format versions. A teacher name does not identify the exact model weights.
+
+A changed story, an old text file without evidence, a missing half, a link or a failed check stops the run. Inspect the reported positions. Do not manufacture evidence from a filename or move historical files to make room. Restore **both** files from a verified matching backup, or use `--output` with a clean separate directory for a changed source or policy. Keep unselected files intact.
+
+`--no-skip` does not bypass these checks. It keeps the original pair in `.dialogue-backups/<pair-digest>/` under the output directory before requesting a replacement. The digest covers both ordered file hashes. A conflicting backup stops regeneration. Allow disk space for these backups. A failed teacher response leaves existing files in place.
+
+Use a single writer and do not convert concurrently. Each file is installed atomically, **not both together**. A failure between installs may leave an incomplete or mismatched pair. Preserve it for inspection and restore a matching pair or change directories before retrying. Earlier successful pairs remain. The converter reads only top-level `dialogue_*.txt` files, strips the temperature header and ignores adjacent JSON and nested backups. It does not itself verify provenance; never convert an unresolved directory.
+
 #### Resuming original calm and friction generators
 
 Run only one writer at a time. Do not run preparation, cleanup, or another generator against the same inputs or shared registry during generation. `--dry-run` still calls the teacher but does not read or write the output dataset or registry.

@@ -42,6 +42,7 @@ from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeEl
 from rich.console import Console
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from server.corpus import story_provenance as provenance
 from server.ai_clients.ollama_client import OllamaClient, OllamaError, add_ollama_args, resolve_options
 
 load_dotenv(Path(__file__).parent.parent / ".env")
@@ -108,12 +109,16 @@ USER_PROMPT_TEMPLATE = """Story:
 Generate the conversation now."""
 
 
+PREDICTION_LIMIT = 2000
+SOURCE = 'data/datasets/TinyStories/normalized/train'
+
+
 def generate_dialogue(client, story, temperature=0.85):
     """Generate a single conversation about a TinyStories narrative."""
     try:
-        return client.chat(SYSTEM_PROMPT, USER_PROMPT_TEMPLATE.format(story=story), temperature, 2000)
-    except OllamaError as e:
-        console.log(f"[red]Generation error: {e}")
+        return client.chat(SYSTEM_PROMPT, USER_PROMPT_TEMPLATE.format(story=story), temperature, PREDICTION_LIMIT)
+    except OllamaError:
+        console.log("[red]Generation error: teacher request failed")
         return None
 
 
@@ -146,6 +151,7 @@ def generate_corpus(
     skip_existing=True,
     *,
     client,
+    model=None,
 ):
     """Generate dialogue corpus from TinyStories dataset.
 
@@ -159,14 +165,16 @@ def generate_corpus(
     """
 
     output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
-
-    # Load TinyStories
-    console.log("Loading TinyStories dataset...")
-    dataset = load_from_disk("data/datasets/TinyStories/normalized/train")
-
-    # Sample stories (use first N for reproducibility)
-    stories = [dataset[i]['chunk'] for i in range(min(num_stories, len(dataset)))]
+    try:
+        policy = provenance.Policy(model or client.options.model, SYSTEM_PROMPT, USER_PROMPT_TEMPLATE,
+                                   tuple(temp_distribution), tuple(temp_weights), PREDICTION_LIMIT)
+        dataset = load_from_disk(SOURCE)
+        stories = [dataset[i]['chunk'] for i in range(min(num_stories, len(dataset)))]
+        if any(not isinstance(text, str) for text in stories):
+            raise ValueError('Invalid source')
+    except Exception:
+        raise provenance.StoryConflict('Cannot verify source stories or settings. Check the dataset and retry.') from None
+    snapshots = provenance.preflight(output_path, stories, policy, not skip_existing)
 
     console.log(f"Loaded {len(stories)} stories")
     console.log(f"Output directory: {output_path}")
@@ -188,9 +196,7 @@ def generate_corpus(
         task_id = progress.add_task("generating", total=len(stories))
 
         for idx, story in enumerate(stories):
-            # Check if already exists
-            output_file = output_path / f"dialogue_{idx:05d}.txt"
-            if skip_existing and output_file.exists():
+            if skip_existing and snapshots[idx] is not None:
                 skipped += 1
                 progress.advance(task_id)
                 continue
@@ -202,9 +208,13 @@ def generate_corpus(
             dialogue = generate_dialogue(client, story, temperature)
 
             if dialogue and validate_dialogue(dialogue):
-                # Save with metadata comment at top
-                metadata = f"# temperature={temperature}\n\n"
-                output_file.write_text(metadata + dialogue, encoding="utf-8")
+                try:
+                    provenance.publish(output_path, idx, story, policy, snapshots[idx], temperature,
+                                       dialogue, lambda: load_from_disk(SOURCE)[idx]['chunk'])
+                except Exception:
+                    raise provenance.StoryConflict(
+                        f'Publication stopped at position {idx} after {generated} verified saves. '
+                        'Inspect both files; restore a matching pair or use a fresh directory.') from None
                 generated += 1
 
                 if generated % 10 == 0:
@@ -232,7 +242,7 @@ def main():
                        help="Number of stories to process")
     add_ollama_args(parser)
     parser.add_argument("--no-skip", action="store_true",
-                       help="Regenerate existing dialogues")
+                       help="Back up and regenerate verified matches only; never override conflicts")
 
     args = parser.parse_args()
     try:
@@ -241,14 +251,18 @@ def main():
         parser.error(str(exc))
 
     # Temperature distribution: 30% focused (0.7), 40% balanced (0.85), 30% exploratory (1.0)
-    generate_corpus(
-        output_dir=args.output,
-        num_stories=args.num_stories,
-        temp_distribution=(0.7, 0.85, 1.0),
-        temp_weights=(0.3, 0.4, 0.3),
-        skip_existing=not args.no_skip,
-        client=OllamaClient(options),
-    )
+    try:
+        generate_corpus(
+            output_dir=args.output,
+            num_stories=args.num_stories,
+            temp_distribution=(0.7, 0.85, 1.0),
+            temp_weights=(0.3, 0.4, 0.3),
+            skip_existing=not args.no_skip,
+            client=OllamaClient(options),
+            model=options.model,
+        )
+    except provenance.StoryConflict as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":
