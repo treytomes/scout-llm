@@ -129,9 +129,19 @@ class GeneratorStore:
     def __init__(self, raw, registry, name):
         self.raw, self.registry, self.name = raw, registry, name
         self.entries, self.registry_bytes = _registry(registry, name)
+        self.managed = None
+        self.checkpoint = False
+        try:
+            marker = _stat(raw.parent / '.generation')
+        except (OSError, ValueError, RuntimeError):
+            raise PreservationError(f'Cannot verify {raw}; check the original path.') from None
+        if marker is not None:
+            from .managed_dialogue import ManagedDialogue
+            self.managed = ManagedDialogue(raw, registry, name, self.registry_bytes)
+            self.rows = list(self.managed.rows)
+            return
         self.identity = _identity(raw)
         self.rows = load_existing(raw)
-        self.checkpoint = False
         self._check()
 
     def _check(self):
@@ -141,6 +151,10 @@ class GeneratorStore:
             raise PreservationError(f'Dataset changed at {self.raw}; inspect it before retrying.')
 
     def save(self, rows):
+        if self.managed is not None:
+            self.managed.save(rows)
+            self.rows = list(self.managed.rows)
+            return
         import datasets as hf
         from .bounded import rename_noreplace
         self._check()
@@ -168,6 +182,10 @@ class GeneratorStore:
             raise PreservationError(f'Checkpoint error at {self.raw}; inspect the selected rows before retrying.') from None
 
     def register(self, entry):
+        if self.managed is not None:
+            # Registration was required at admission. Recheck even on a complete rerun.
+            self.managed.save(self.rows)
+            return False
         from .bounded import rename_noreplace
         try:
             self._check()

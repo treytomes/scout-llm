@@ -1,4 +1,4 @@
-const operations = ["download", "normalize", "tokenize"];
+const statusOperations = ["download", "normalize", "tokenize", "append"];
 const hasText = value => typeof value === "string" && value.trim().length > 0;
 const active = state => state === "starting" || state === "running";
 
@@ -8,7 +8,7 @@ function validStatus(data, name) {
   if (state === "idle") {
     if (operation !== null || job_id !== null) return false;
   } else {
-    if (!operations.includes(operation) || !hasText(job_id)) return false;
+    if (!statusOperations.includes(operation) || !hasText(job_id)) return false;
     if (!active(state) && state !== "complete" && state !== "failed") return false;
   }
   return [downloaded, normalized, tokenized].every(value => typeof value === "boolean")

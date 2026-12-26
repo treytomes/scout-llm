@@ -16,13 +16,13 @@ import datasets as hf
 from . import reflective_stages
 from .bounded import MAX_RAW_BYTES, check_text, rename_noreplace
 from .models.packed_chunk_dataset import reflective_source
-from .preparation import selection_guard
+from .preparation import check_append_scope, selection_guard
 from .local_files import exchange as _exchange, tree_digest
 
 
 _STAGES = ('raw', 'normalized', 'tokenized')
-_INPUTS = {'download': 0, 'normalize': 1, 'tokenize': 2}
-_OUTPUTS = {'download': 2, 'normalize': 2, 'tokenize': 3}
+_INPUTS = {'append': 0, 'download': 0, 'normalize': 1, 'tokenize': 2}
+_OUTPUTS = {'append': 1, 'download': 2, 'normalize': 2, 'tokenize': 3}
 _DAILY = 'DailyDialogNormalizer'
 _RECORD = '.generation'
 
@@ -32,7 +32,19 @@ def _require(condition):
         raise ValueError('Invalid or mismatched dataset generation')
 
 
+def ordered_digest(rows) -> str:
+    """Hash exact ordered UTF-8 text with unambiguous byte-length framing."""
+    digest = sha256()
+    for row in rows:
+        payload = row['text'].encode('utf-8')
+        digest.update(len(payload).to_bytes(8, 'big'))
+        digest.update(payload)
+    return digest.hexdigest()
+
+
 def _outputs(path, name, operation, variant):
+    if operation == 'append':
+        check_append_scope(path, name)
     if variant is None:
         return _STAGES[:_OUTPUTS[operation]]
     _require(variant == 'calibration-v1' and path.name == 'voice_calibration'
@@ -127,7 +139,7 @@ def _record(path, name):
         return None  # structurally checked legacy data, no invented provenance
     _require(not directory.is_symlink())
     file, = directory.iterdir()
-    _require(not file.is_symlink())
+    _require(not file.is_symlink() and file.is_file() and file.stat().st_nlink == 1)
     raw = file.read_bytes()
     _require(file.name == sha256(raw).hexdigest() + '.json')
     record = json.loads(raw)
@@ -137,6 +149,10 @@ def _record(path, name):
         _require(record['variant'] is not None)
     outputs = _outputs(path, record['normalizer'], record['operation'], record.get('variant'))
     _require(set(record['stages']) == set(outputs))
+    if record['operation'] == 'append':
+        _require(isinstance(record['parent_id'], str) and record['parent_id']
+                 and record['parent_id'] != record['job_id'])
+        _require({p.name for p in path.iterdir()} == {'raw', _RECORD})
     return record
 
 
@@ -154,10 +170,31 @@ def _verified(path, name):
         actual = _stage(path, stage, name, previous)
         if record:
             _require(actual == record['stages'][stage])
+            if record['operation'] == 'append':
+                from .generator_store import _rows
+                _require(ordered_digest(_rows(path / 'raw', staged=True)) == record['ordered_digest'])
         if merge:
             _require(actual['sha256'] == merge['files'][stage] and actual['counts'] == merge['counts'])
         yield actual
         previous = actual
+
+
+def verified_parent(path: Path, normalizer_name: str | None) -> str:
+    """Require a whole managed original, not merely a readable #33 prefix."""
+    from .generator_store import _rows
+
+    try:
+        check_append_scope(path, normalizer_name)
+        _require(path.resolve() == path.absolute() and not _sealed(path))
+        record = _record(path, normalizer_name)
+        _require(record and isinstance(record['job_id'], str))
+        _require({p.name for p in path.iterdir()} == {_RECORD, *record['stages']})
+        _require(len(list(_verified(path, normalizer_name))) == len(record['stages']))
+        if record['operation'] != 'append':
+            _rows(path / 'raw')  # generator schema is stricter than general #33
+        return record['job_id']
+    except Exception as exc:
+        raise ValueError('Invalid managed append parent.') from exc
 
 
 def inspect(path: Path, normalizer_name: str | None) -> tuple[bool, bool, bool]:
@@ -185,6 +222,9 @@ def check(path: Path, normalizer_name: str | None, operation: str) -> None:
         raise FileExistsError('Protected dataset; choose a fresh destination.')
     if operation == 'delete':
         return
+    if operation == 'append':
+        verified_parent(path, normalizer_name)
+        return
     inputs = _INPUTS[operation]
     if normalizer_name == _DAILY or _reflective(path, normalizer_name):
         if any(os.path.lexists(path / s) for s in _STAGES[inputs:]):
@@ -204,10 +244,17 @@ def _identity(path):
 
 
 def publish(path: Path, normalizer_name: str | None, operation: str, job_id: str, build,
-            *, variant=None, precommit=None) -> None:
+            *, variant=None, precommit=None, append_parent=None, append_digest=None) -> None:
     outputs = _outputs(path, normalizer_name, operation, variant)
     parent = _identity(path)
-    check(path, normalizer_name, operation)
+    if operation == 'append':
+        from .generator_store import _rows
+        _require(verified_parent(path, normalizer_name) == append_parent != job_id)
+        _require(isinstance(job_id, str) and job_id)
+        prior = _rows(path / 'raw')
+    else:
+        _require(append_parent is None and append_digest is None)
+        check(path, normalizer_name, operation)
     path.parent.mkdir(parents=True, exist_ok=True)
     history = Path(mkdtemp(prefix='.history-', dir=path.parent))
     candidate = history / path.name
@@ -241,6 +288,11 @@ def publish(path: Path, normalizer_name: str | None, operation: str, job_id: str
         stages[stage] = previous = actual
     evidence = dict(version=1, dataset=path.name, normalizer=normalizer_name,
                     job_id=job_id, operation=operation, stages=stages)
+    if operation == 'append':
+        rows = _rows(candidate / 'raw', staged=True)
+        _require(len(rows) > len(prior) and rows[:len(prior)] == prior)
+        _require(ordered_digest(rows) == append_digest)
+        evidence.update(parent_id=append_parent, ordered_digest=append_digest)
     if variant is not None:
         evidence['variant'] = variant
     raw = json.dumps(evidence, sort_keys=True).encode()
