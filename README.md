@@ -243,6 +243,27 @@ python scripts/voice_calibration_train.py --regex-only --dry-run
   The orchestrator's `--response-timeout` defaults to 660 seconds. If you raise
   speaker `--timeout`, set a longer response window allowing for polling and shutdown.
 
+**Local Scout turns (Linux):** Run one `src/conversation/scout_speaker.py`
+process per append-only JSONL log. Use the same updated conversation tools for
+all writers. They coordinate short reads and appends with advisory file locks;
+no lock is held across generation, input or waiting. Old or external writers
+that ignore these locks can still race. Do not replace or truncate a live log.
+
+Only the final complete `Scout` signal invites a reply. A newer signal (even
+another `Scout` signal) or spoken turn supersedes the earlier invitation.
+The orchestrator timeout ends its wait, **not** Scout’s pending turn. A late
+reply can still appear if the log has not changed, even after a pass or quit.
+The next invitation cannot claim that earlier response.
+
+Empty or failed generation writes nothing. Give a fresh signal to try again;
+restarting the speaker can retry a still-unanswered signal. A completed turn
+is not replayed. Scout waits on unreadable, malformed or incomplete input.
+Keep one UTF-8 JSON object per newline with a timestamp and either a signal or
+speaker/text. Blank lines are ignored. On a lock or uncertain write failure,
+stop writers, preserve the original log and inspect the final records before
+restarting. Never append blindly after a partial write. These checks concern
+the local log protocol, not web chat or cancellation of a model request.
+
 **Timing on Linux:** `--timeout` defaults to 600 finite positive seconds per call,
 including lock wait, cold model load and the full HTTP response. The five tools
 serialize client operations via `/home/trey/.cache/scout-llm/ollama.lock`; do not
