@@ -4,19 +4,24 @@ Automated training monitor for Scout v2 Module 0 (TinyStories).
 Watches for new checkpoints, runs probe prompts, evaluates quality and loss metrics.
 """
 
-import json
-import time
-from pathlib import Path
+import argparse
+from collections.abc import Mapping
 from datetime import datetime
-import torch
-import pandas as pd
-from transformers import AutoTokenizer
-
+import json
+from pathlib import Path
+import re
+import stat
 import sys
-sys.path.insert(0, str(Path(__file__).parent / "src" / "server"))
+import time
 
-from model.loader import load_model
-from cli_repl import stream_generate
+import pandas as pd
+import torch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA = ROOT / 'data'
+CHECKPOINTS = DATA / 'checkpoints'
+NUMBERED = re.compile(r'model_(?:p[0-9]+_)?(?P<step>[0-9]+)\.pt')
 
 
 # Test prompts designed for Phase 0b dialogue evaluation.
@@ -31,29 +36,69 @@ TEST_PROMPTS = [
 ]
 
 
+def numbered_step(name: str) -> int:
+    match = NUMBERED.fullmatch(name)
+    if not match:
+        raise ValueError(f'Unsupported checkpoint name: {name!r}')
+    return int(match['step'])
+
+
+def regular_file_info(path):
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f'Not a regular file: {path}')
+    return info
+
+
 def get_latest_checkpoint():
-    """Get the most recent checkpoint file."""
-    checkpoint_dir = Path("data/checkpoints")
-    checkpoints = list(checkpoint_dir.glob("model_*.pt"))
-    if not checkpoints:
-        return None
-    return max(checkpoints, key=lambda p: p.stat().st_mtime)
+    """Pick by modification time, never by step (steps can reset)."""
+    best = None
+    for path in CHECKPOINTS.iterdir():
+        if not path.match('model_*.pt'):
+            continue
+        try:
+            numbered_step(path.name)
+            info = regular_file_info(path)
+        except (ValueError, OSError) as exc:
+            print(f'Skipping {path}: {exc}', file=sys.stderr)
+            continue
+        candidate = (info.st_mtime_ns, path.name)
+        if best is None or candidate > best:
+            best = candidate
+    return CHECKPOINTS / best[1] if best else None
 
 
 def get_checkpoint_step(checkpoint_path):
-    """Extract step number from checkpoint filename."""
-    stem = checkpoint_path.stem  # e.g., "model_12500"
-    if stem == "latest":
-        # Load checkpoint to get step
-        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        return ckpt.get("step", 0)
-    parts = stem.split("_")
-    return int(parts[1]) if len(parts) > 1 else 0
+    if checkpoint_path.name != 'latest.pt':
+        return numbered_step(checkpoint_path.name)
+
+    # As with model loading, only open trusted local checkpoints.
+    try:
+        checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+    except Exception as exc:
+        raise ValueError(f'Cannot read {checkpoint_path}: {exc}') from exc
+    step = checkpoint.get('step') if isinstance(checkpoint, Mapping) else None
+    if type(step) is not int or step < 0:
+        raise ValueError(f'Invalid or missing step in {checkpoint_path}')
+    return step
+
+
+def select_checkpoint(name):
+    if name is None:
+        path = get_latest_checkpoint()
+        if path is None:
+            raise ValueError(f'No valid numbered checkpoints in {CHECKPOINTS}')
+    else:
+        if not name:
+            raise ValueError('Empty --checkpoint argument')
+        path = CHECKPOINTS / name
+        regular_file_info(path)
+    return path, get_checkpoint_step(path)
 
 
 def get_latest_loss_metrics():
     """Read the most recent training log for loss metrics."""
-    log_dir = Path("data/training_log")
+    log_dir = DATA / "training_log"
     log_files = list(log_dir.glob("training_*.csv"))
     if not log_files:
         return None
@@ -89,6 +134,13 @@ def get_latest_loss_metrics():
 @torch.no_grad()
 def probe_checkpoint(checkpoint_path, prompt, max_tokens=100):
     """Run a single probe on a checkpoint and return the response."""
+    # Defer runtime dependencies until a real probe is requested.
+    server = str(ROOT / 'src' / 'server')
+    if server not in sys.path:
+        sys.path.insert(0, server)
+    from model.loader import load_model
+    from transformers import AutoTokenizer
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = load_model(checkpoint_path, device)
     model.eval()
@@ -208,9 +260,10 @@ def check_loss_concerns(metrics):
     return concerns
 
 
-def run_evaluation(checkpoint_path):
+def run_evaluation(checkpoint_path, *, step=None):
     """Run full evaluation on a checkpoint."""
-    step = get_checkpoint_step(checkpoint_path)
+    if step is None:
+        step = get_checkpoint_step(checkpoint_path)
 
     print(f"\n{'='*70}")
     print(f"Evaluating checkpoint: {checkpoint_path.name} (step {step})")
@@ -293,10 +346,10 @@ def run_evaluation(checkpoint_path):
     }
 
 
-def save_report(report, report_dir="data/training_monitor"):
+def save_report(report, report_dir=DATA / "training_monitor"):
     """Save evaluation report to JSON."""
     report_path = Path(report_dir)
-    report_path.mkdir(exist_ok=True)
+    report_path.mkdir(parents=True, exist_ok=True)
 
     filename = f"eval_step_{report['step']}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     filepath = report_path / filename
@@ -307,50 +360,42 @@ def save_report(report, report_dir="data/training_monitor"):
     print(f"Report saved: {filepath}")
 
 
-if __name__ == "__main__":
-    import argparse
-
+def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--checkpoint", "-c", help="Specific checkpoint to evaluate (default: latest)")
-    parser.add_argument("--watch", action="store_true", help="Continuous monitoring mode")
-    parser.add_argument("--interval", type=int, default=360, help="Check interval in seconds (default: 360 = 6 min)")
-    args = parser.parse_args()
+    parser.add_argument('--checkpoint', '-c', help='Trusted file under data/checkpoints or an absolute path (default: newest numbered file)')
+    parser.add_argument('--watch', action='store_true', help='Watch numbered files; overrides -c')
+    parser.add_argument('--interval', type=int, default=360, help='Check interval in seconds (default: 360)')
+    args = parser.parse_args(argv)
 
     if args.watch:
-        print("Starting continuous monitoring...")
-        print(f"Check interval: {args.interval}s ({args.interval/60:.1f} minutes)")
-        print("Press Ctrl+C to stop\n")
-
-        last_checked_step = -1
-
-        try:
-            while True:
-                checkpoint = get_latest_checkpoint()
-                if checkpoint:
-                    step = get_checkpoint_step(checkpoint)
-                    if step > last_checked_step:
-                        report = run_evaluation(checkpoint)
-                        save_report(report)
-                        last_checked_step = step
-                    else:
-                        print(f"[{datetime.now().strftime('%H:%M:%S')}] No new checkpoint (last: step {last_checked_step})")
+        print(f'Starting continuous monitoring every {args.interval}s. Press Ctrl+C to stop.')
+    selection = None if args.watch else args.checkpoint
+    last_checked_step = -1
+    try:
+        while True:
+            try:
+                checkpoint, step = select_checkpoint(selection)
+            except (OSError, ValueError) as exc:
+                target = CHECKPOINTS / (selection or '')
+                print(f'Checkpoint selection failed for {target}: {exc}', file=sys.stderr)
+                if not args.watch:
+                    return 1
+            else:
+                if step > last_checked_step:
+                    report = run_evaluation(checkpoint, step=step)
+                    save_report(report)
+                    last_checked_step = step
                 else:
-                    print(f"[{datetime.now().strftime('%H:%M:%S')}] No checkpoints found")
+                    print(f"[{datetime.now():%H:%M:%S}] No new checkpoint (last: step {last_checked_step})")
+                if not args.watch:
+                    return 0
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        if not args.watch:
+            raise
+        print("Monitoring stopped.")
+        return 0
 
-                time.sleep(args.interval)
-        except KeyboardInterrupt:
-            print("\nMonitoring stopped.")
 
-    else:
-        # Single evaluation
-        if args.checkpoint:
-            checkpoint = Path("data/checkpoints") / args.checkpoint
-        else:
-            checkpoint = get_latest_checkpoint()
-
-        if not checkpoint or not checkpoint.exists():
-            print(f"Checkpoint not found: {checkpoint}")
-            exit(1)
-
-        report = run_evaluation(checkpoint)
-        save_report(report)
+if __name__ == '__main__':
+    sys.exit(main())
