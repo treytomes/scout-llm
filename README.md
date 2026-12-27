@@ -183,6 +183,31 @@ and count local TinyStories dialogue files. It needs no cloud credentials.
 Use `src/monitoring/monitor_training.py` for local training monitoring and the
 Ollama workflows below for dialogue generation and scoring.
 
+### Standalone training monitor
+
+Run `python src/monitoring/monitor_training.py --help` from the repository root,
+or use the absolute script path from anywhere. Import and help do not probe a
+model. **Normal evaluation does**: use only trusted local checkpoints. Defaults
+are under this checkout’s `data/`: `checkpoints/` for weights, `training_log/`
+for the newest training CSV and `training_monitor/` for JSON reports. Reports
+previously written elsewhere are not moved. The CSV need not match the checkpoint.
+
+- With no arguments, evaluate the most recently modified numbered file
+  (`model_12500.pt` → step 12500; `model_p1_100.pt` → step 100). Names are
+  case-sensitive with unsigned ASCII digits. Equal timestamps favor the
+  lexicographically greatest filename. Invalid `model_*.pt` entries warn and
+  are skipped. `latest.pt` is never selected automatically.
+- `-c latest.pt` reads the checkpoint’s own nonnegative integer `step`.
+  `--checkpoint` accepts a path relative to `data/checkpoints/` or an absolute
+  path. A bad selection exits 1 without falling back or writing a report.
+- `--watch` ignores `-c`, retries selection errors after `--interval` seconds
+  (default 360), and evaluates only strictly increasing steps. Restart it when
+  the step counter resets, including between phases.
+
+If selection fails, inspect the reported path, filename and metadata or restore
+an independently verified copy. Preserve originals. A valid name does not
+verify weights or guarantee that a concurrent save has finished.
+
 As of 2026-12-23, Scout no longer ships `src/cdk/`, `src/launch_training_remote.py`,
 `src/server/train_sagemaker.py`, `src/monitoring/check_aws_token.py` or
 `src/monitoring/check_aws_costs.py`. Check external jobs for those paths before
