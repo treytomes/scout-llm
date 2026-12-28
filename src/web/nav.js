@@ -3,6 +3,7 @@ const NAV_LINKS = [
   { label: "Control Panel", href: "/control-panel/" },
   { label: "Training",      href: "/training/" },
   { label: "Tokenizer",     href: "/tokenizer/" },
+  { label: "Playroom",      href: "/playroom/" },
   { label: "Memory Search", href: "/memory-search/" },
 ];
 
@@ -15,17 +16,18 @@ export function insertNav() {
   title.textContent = "Scout";
   nav.appendChild(title);
 
-  const currentPath = window.location.pathname.replace(/\/?$/, "/").replace(/^([^/]*\/[^/]*).*/, "$1/");
 
   for (const { label, href } of NAV_LINKS) {
     const a = document.createElement("a");
     a.href = href;
     a.textContent = label;
 
-    const normalizedHref = href.replace(/\/?$/, "/");
     const isHome = href === "/" && window.location.pathname === "/";
-    const isActive = isHome || (href !== "/" && window.location.pathname.startsWith(href));
-    if (isActive) a.classList.add("active");
+    const isActive = isHome || (href !== "/" && `${window.location.pathname}/`.startsWith(href));
+    if (isActive) {
+      a.classList.add("active");
+      a.setAttribute("aria-current", "page");
+    }
 
     nav.appendChild(a);
   }

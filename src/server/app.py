@@ -40,6 +40,12 @@ def index():
     return FileResponse(config.WEB_DIR / "chat.html")
 
 
+@app.get("/playroom")
+@app.get("/playroom/")
+def playroom():
+    return FileResponse(config.WEB_DIR / "playroom.html")
+
+
 @app.get("/control-panel")
 @app.get("/control-panel/")
 def control_panel():
