@@ -176,6 +176,38 @@ Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in your browser. If Scout 
 
 ---
 
+## Playroom M0
+
+Open **Playroom** (`/playroom/`) on a server running this revision. Each page
+starts its own paused, scripted room. No model is connected. This is not a
+training source, a live session with other people, or a persistent save.
+
+- **Step** advances one tick. Follow the six-turn demonstration: two spoons are
+  offered, Scout and Naomi reach for the same one, Scout moves, bumps the box,
+  turns, and sees Trey remove the other spoon. No tick passes while you wait.
+- **Manual** keeps the room but cancels future scripted choices. Choose one
+  action per actor and set hand targets. X increases right, Y down from (0,0).
+  The T and N outlines show pending targets, not objects. Both hands can reach
+  X 2–4, Y 3–5. Step resolves Scout first, then Trey, then Naomi. A physically
+  impossible action spends the turn. Verbs return to wait; targets persist.
+- **Replay** recomputes recorded steps. Next advances through them; divergence
+  stops playback at the last verified frame. Exit replay restores live choices.
+  At 128 ticks replay or reset. **Reset** returns to Demo and discards history;
+  reloading also starts over.
+
+The gold rover and its arrow show Scout’s location and heading on the full
+observer map. Expand Object positions for a text listing. The adjacent 64×64
+RGB image is a separate local view: forward is up, Scout’s hand is in the
+second cell from the left on the bottom row. Walls and the box hide farther
+cells in their columns. Contact lasts one tick after a blocked step or failed
+push. Holding reports a nonempty grip. These are simulated signals, not a
+measurement of displacement, force, or subjective experience. The observer
+has privileged information; this separation is not a browser security boundary.
+
+Offline browser-engine tests: `node --test tests/playroom.test.mjs`.
+Run all frontend checks with `node --test tests/*.test.mjs` separately from
+`sh scripts/test-all.sh`, which covers the Python page routes.
+
 ## Local operation and retired tooling
 
 Run `python src/monitoring/check_scout_status.py` to read the latest training CSV

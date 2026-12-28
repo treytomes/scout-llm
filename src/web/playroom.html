@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Playroom · Scout</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/playroom.css">
+  <script type="module" src="/static/playroom.mjs"></script>
+</head>
+<body>
+<main>
+  <header>
+    <div><small>SCOUT LAB &nbsp; / &nbsp; M0</small><h1>Playroom</h1></div>
+    <div class="notice">Scripted demo — no model connected<br><span>Local to this tab. Refresh starts over.</span></div>
+  </header>
+  <section class="transport" aria-label="Playback">
+    <b id="mode"></b><span id="tick"></span>
+    <div class="buttons">
+      <button id="step">Step</button><button id="manual">Manual</button>
+      <button id="replay">Replay</button><button id="reset">Reset</button>
+    </div>
+  </section>
+  <p role="alert" id="error"></p>
+  <div class="panels">
+    <section>
+      <h2>Room <small>OBSERVER · 8 × 8</small></h2>
+      <canvas id="board" width="640" height="640" role="img" aria-label="Full room, described below"></canvas>
+      <div id="position"></div>
+      <details><summary>Object positions</summary><div id="objects"></div></details>
+    </section>
+    <section>
+      <h2>Scout’s view <small>64 × 64 RGB</small></h2>
+      <canvas id="eye" width="64" height="64" role="img" aria-label="Local sensor image, facing up"></canvas>
+      <div class="signals"><span id="contact"></span><span id="grip"></span></div>
+      <p>Forward is up. Dark cells are hidden. The hand marks Scout’s position.</p>
+    </section>
+    <section id="actions">
+      <h2 id="heading">Next actions</h2>
+      <div id="actors"></div>
+      <p id="hint"></p>
+    </section>
+  </div>
+  <section class="log"><h2>Tick history <small>NEWEST FIRST</small></h2>
+    <div id="latest" role="status"></div><ol id="past" aria-label="Previous ticks" tabindex="0"></ol>
+  </section>
+</main>
+</body></html>
