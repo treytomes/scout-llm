@@ -1,3 +1,4 @@
+import {decode,encode,episodeKey,maxBytes} from './capture.mjs';
 import {insertNav} from './nav.js';
 import {Room,Replay,batch,demo,limit} from './room.mjs';
 import {paint,paintBoard} from './pixels.mjs';
@@ -7,7 +8,7 @@ const el=id=>document.getElementById(id);
 const directions=['North','East','South','West'];
 const names={coral:'coral spoon',mint:'mint spoon',disc:'red disc',square:'blue square'};
 const display=value=>names[value] || value || 'empty';
-let room, replay, scripted;
+let room, replay, scripted, imported=null, busy=false;
 const actors=new Room().header.roster;
 const nudge=el('nudge');
 nudge.onchange=render;
@@ -42,12 +43,13 @@ function stage([scout='wait',trey,naomi]=[]) {
   });
 }
 function reset() {
-  room=new Room(); scripted=true; replay=null;
+  room=new Room(); scripted=true; replay=null; imported=null;
+  el('file-status').textContent='';
   stage(demo[0]);render();
 }
 function targetsAt(tick) {
   const targets=[[3,3],[4,3]];
-  for(const {input} of room.history.slice(1,tick+1)) {
+  for(const {input} of (imported??room).history.slice(1,tick+1)) {
     input.intents.slice(1).forEach(({x,y},i)=>{if(x!==undefined) targets[i]=[x,y];});
   }
   return targets;
@@ -79,13 +81,17 @@ function render() {
   const player=replay??room;
   const {tick,frame}=player;
   const full=room.tick===limit;
-  const locked=!!replay||scripted||full;
-  el('mode').textContent=replay?'Replay':scripted?'Demo':'Manual';
-  el('tick').textContent=`Tick ${Math.max(tick,0)} / ${replay?room.tick:scripted?demo.length:limit}`;
+  const locked=busy||!!replay||scripted||full;
+  el('reset').disabled=busy;
+  el('download').disabled=busy||!!replay||!room.tick;
+  el('open').disabled=busy||!!replay;
+  el('file').disabled=busy||!!replay;
+  el('mode').textContent=imported?'File replay':replay?'Replay':scripted?'Demo':'Manual';
+  el('tick').textContent=`Tick ${Math.max(tick,0)} / ${replay?(imported??room).tick:scripted?demo.length:limit}`;
   el('step').textContent=replay?'Next':'Step';
-  el('step').disabled=replay?replay.done:full;
-  el('manual').disabled=!!replay||!scripted;
-  el('replay').disabled=!room.tick;
+  el('step').disabled=busy||(replay?replay.done:full);
+  el('manual').disabled=busy||!!replay||!scripted;
+  el('replay').disabled=busy||(!replay&&!room.tick);
   el('replay').textContent=replay?'Exit replay':'Replay';
   el('error').textContent=replay && replay.error!==null?`Replay stopped: mismatch at tick ${replay.error}.`:'';
   el('heading').textContent=replay?'Recorded actions':'Next actions';
@@ -121,7 +127,7 @@ function render() {
     el(id).textContent=`${label}: ${on?'yes':'no'}`;el(id).classList.toggle('on',on);
   }
   el('latest').textContent=tick?line(frame):'Ready · No actions yet.';
-  for (const prev of room.history.slice(1,tick).reverse()) {
+  for (const prev of (imported??room).history.slice(1,tick).reverse()) {
     const li=document.createElement('li');li.textContent=line(prev);el('past').append(li);
   }
 }
@@ -140,13 +146,55 @@ el('step').onclick=()=>{
   }
   render();
 };
+function beginReplay(source) {
+  const moves=currentTargets().map((xy,i)=>[controls[i+1].verb.value,...xy]);
+  saved={moves:[controls[0].verb.value,...moves],direction:nudge.value};
+  replay=new Replay(source.header,source.history);
+}
+
 el('replay').onclick=()=>{
-  if(replay) {replay=null;stage(saved.moves);nudge.value=saved.direction;}
-  else {
-    const moves=currentTargets().map((xy,i)=>[controls[i+1].verb.value,...xy]);
-    saved={moves:[controls[0].verb.value,...moves],direction:nudge.value};
-    replay=new Replay(room.header,room.history);
-  }
+  if(replay) {
+    if(imported) el('file-status').textContent='';
+    imported=null; replay=null; stage(saved.moves); nudge.value=saved.direction;
+  } else beginReplay(room);
   render();
+};
+
+async function recording(file) {
+  if(busy || replay) return;
+  busy=true;
+  const status=el('file-status');
+  status.textContent=file?'Checking recording…':'Preparing recording…';
+  render();
+  try {
+    if(file && file.size>maxBytes) throw Error('Oversize');
+    const text=file ? new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await file.arrayBuffer())
+                    : encode(room);
+    const source=file?decode(text):room;
+    const key=await episodeKey(text);
+    if(file) {
+      beginReplay(source);
+      imported=source;
+    } else {
+      const a=document.createElement('a');
+      a.download=`playroom-${key}.json`;
+      a.href=URL.createObjectURL(new Blob([text],{type:'application/json'}));
+      try {a.click();} finally {URL.revokeObjectURL(a.href);}
+    }
+    status.textContent=`${file?'Imported replay':'Download prepared'} · ${source.tick} ticks · ${key}`;
+  } catch {
+    status.textContent=file?'Cannot open recording. Use an unchanged M2 file up to 8 MiB.':
+      'Cannot prepare recording. Use HTTPS or localhost and try again.';
+  } finally {
+    busy=false;render();
+  }
+}
+
+el('download').onclick=()=>recording(null);
+el('open').onclick=()=>el('file').click();
+el('file').onchange=()=>{
+  const file=el('file').files[0];
+  el('file').value='';
+  if(file) recording(file);
 };
 reset();

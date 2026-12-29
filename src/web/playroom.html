@@ -11,7 +11,7 @@
 <body>
 <main>
   <header>
-    <div><small>SCOUT LAB &nbsp; / &nbsp; M1</small><h1>Playroom</h1></div>
+    <div><small>SCOUT LAB &nbsp; / &nbsp; M2</small><h1>Playroom</h1></div>
     <div class="notice">Scripted demo — no model connected<br><span>Local to this tab. Refresh starts over.</span></div>
   </header>
   <section class="transport" aria-label="Playback">
@@ -56,6 +56,16 @@
       <p id="hint"></p>
     </section>
   </div>
+  <section class="log recording" aria-label="Local recordings">
+    <h2>Recordings <small>LOCAL ONLY</small></h2>
+    <div class="file-actions">
+      <button id="download" disabled>Download recording</button>
+      <button id="open">Open recording</button>
+      <input hidden type="file" id="file" accept=".json,application/json">
+    </div>
+    <p>Full observer data, not training input. Open a file for read-only replay. Nothing is uploaded. Refresh clears this tab.</p>
+    <div id="file-status" role="status"></div>
+  </section>
   <section class="log"><h2>Tick history <small>NEWEST FIRST</small></h2>
     <div id="latest" role="status"></div><ol id="past" aria-label="Previous ticks" tabindex="0"></ol>
   </section>
