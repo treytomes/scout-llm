@@ -176,7 +176,7 @@ Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in your browser. If Scout 
 
 ---
 
-## Playroom M1 · motion feedback
+## Playroom M2 · local recordings
 
 Open **Playroom** (`/playroom/`) on a server running this revision. Each page
 starts its own paused, scripted room. No model is connected. This is not a
@@ -219,6 +219,41 @@ The proposed learner input consists of the unchanged RGB/contact/holding sensor
 and, under rules 2, the relative `motion` record only. The observer history names
 nudges. Their effects may be inferred without supplying a source or actor ID. The observer
 has privileged information; this separation is not a browser security boundary.
+
+### Record and inspect an episode
+
+After at least one tick, **Download recording** saves committed history only,
+not the next staged choices. The JSON **includes the full observer map**.
+It stays local unless you share it. **Open recording** verifies a file up to
+8 MiB by reconstructing every action and comparing the exact canonical bytes.
+It starts a separate read-only replay. Exit replay restores the live room,
+including pending choices. Reset discards both histories; refresh clears this
+tab. Save before refreshing. Original rules-1 recordings are not portable.
+The SHA-256 filename identifies content, not authorship or independent samples.
+
+From the repository root, with Node 24 (substitute your recording path):
+
+```sh
+node --input-type=module - ./playroom-example.json <<'JS'
+import {readFileSync} from 'node:fs';
+import {decode, transitions, graspExamples} from './src/web/capture.mjs';
+const room = decode(readFileSync(process.argv[2], 'utf8'));
+console.log('transitions:', [...transitions(room)].length);
+for (const {input, target} of graspExamples(room)) {
+  console.log('previous command:', input.motion.intent, 'outcome:', target);
+}
+JS
+```
+
+Both iterators snapshot the committed episode when requested. A transition is
+`before → action → after`. Only `before` can inform an action. For isolated
+empty-hand grasp attempts with both facilitators waiting, `input` is that
+prior observation and `target` is the resulting grip bit, never a feature.
+The default demo has no such example: Naomi acts during the grasp. In Manual,
+place a spoon at (3,3), then grasp with both hands waiting. Repeat from reset
+with the spoon at (4,3) for a miss. Archives are development-only; keep related
+layouts and variants together when designing independent evaluation splits.
+No model is trained or connected by this page.
 
 Offline browser-engine tests: `node --test tests/playroom.test.mjs`.
 Run all frontend checks with `node --test tests/*.test.mjs` separately from
