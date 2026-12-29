@@ -11,7 +11,7 @@
 <body>
 <main>
   <header>
-    <div><small>SCOUT LAB &nbsp; / &nbsp; M0</small><h1>Playroom</h1></div>
+    <div><small>SCOUT LAB &nbsp; / &nbsp; M1</small><h1>Playroom</h1></div>
     <div class="notice">Scripted demo — no model connected<br><span>Local to this tab. Refresh starts over.</span></div>
   </header>
   <section class="transport" aria-label="Playback">
@@ -33,11 +33,26 @@
       <h2>Scout’s view <small>64 × 64 RGB</small></h2>
       <canvas id="eye" width="64" height="64" role="img" aria-label="Local sensor image, facing up"></canvas>
       <div class="signals"><span id="contact"></span><span id="grip"></span></div>
+      <div id="motion" aria-live="polite">
+        <div class="motion-summary"><span id="command"></span><strong id="movement"></strong></div>
+        <dl>
+          <div><dt>Forward</dt><dd id="forward"></dd></div>
+          <div><dt>Right</dt><dd id="right"></dd></div>
+          <div><dt>¼ turns</dt><dd id="turn"></dd></div>
+        </dl>
+      </div>
       <p>Forward is up. Dark cells are hidden. The hand marks Scout’s position.</p>
     </section>
     <section id="actions">
       <h2 id="heading">Next actions</h2>
       <div id="actors"></div>
+      <div class="nudge">
+        <label for="nudge">Nudge Scout</label>
+        <select id="nudge" aria-describedby="hint">
+          <option value="">None</option><option value="forward">Forward</option>
+          <option value="back">Back</option><option value="left">Left</option><option value="right">Right</option>
+        </select>
+      </div>
       <p id="hint"></p>
     </section>
   </div>
