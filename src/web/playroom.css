@@ -63,3 +63,13 @@ summary { cursor:pointer; }
   .transport { position:sticky; top:0; z-index:2; }
 }
 canvas[hidden] { display:none; }
+#motion { margin-top:12px; background:#101923; border-radius:10px; padding:10px 12px; }
+.motion-summary,.nudge { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:14px; }
+.motion-summary strong { color:#81ead0; }
+#motion dl { display:grid; grid-template-columns:repeat(3,1fr); margin:8px 0 0; text-align:center; }
+#motion dl div + div { border-left:1px solid #354257; }
+#motion dt { font-size:12px; color:#becbda; }
+#motion dd { font:600 18px ui-monospace,monospace; margin:3px 0 0; }
+#motion dd.active { color:#ffda84; }
+.nudge { border-top:1px solid #364052; padding:12px 0 6px; font-weight:600; }
+.nudge select { min-width:45%; }

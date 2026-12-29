@@ -176,7 +176,7 @@ Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in your browser. If Scout 
 
 ---
 
-## Playroom M0
+## Playroom M1 · motion feedback
 
 Open **Playroom** (`/playroom/`) on a server running this revision. Each page
 starts its own paused, scripted room. No model is connected. This is not a
@@ -200,8 +200,24 @@ observer map. Expand Object positions for a text listing. The adjacent 64×64
 RGB image is a separate local view: forward is up, Scout’s hand is in the
 second cell from the left on the bottom row. Walls and the box hide farther
 cells in their columns. Contact lasts one tick after a blocked step or failed
-push. Holding reports a nonempty grip. These are simulated signals, not a
-measurement of displacement, force, or subjective experience. The observer
+push. Holding reports a nonempty grip. The motion panel reports the completed command, not the one being staged.
+Forward and right are signed cells relative to the **previous** heading. Turns
+are signed quarter turns (+1 right, −1 left). A blocked step reports step with
+zero displacement and contact. All deltas reset each tick. These are simulated
+signals, not force, acceleration or subjective experience.
+
+To compare identical views, start in **Manual**, choose Scout’s `step` and press
+**Step**. Reset, return to Manual, leave everyone at `wait`, select **Nudge
+Scout → Forward**, then Step. Both move one cell forward, but the latter reports
+`wait`. Try Left from reset: the bead blocks the nudge, then a wait clears
+contact. A nudge is a one-tick observer intervention, not an extra hand action.
+Changing an action or nudge does not move anything until Step. Cancel with None.
+Replay checks the motion record under rules 2; rules 1 recordings retain the
+original sensor-only format. Neither format persists across a page refresh.
+
+The proposed learner input consists of the unchanged RGB/contact/holding sensor
+and, under rules 2, the relative `motion` record only. The observer history names
+nudges. Their effects may be inferred without supplying a source or actor ID. The observer
 has privileged information; this separation is not a browser security boundary.
 
 Offline browser-engine tests: `node --test tests/playroom.test.mjs`.

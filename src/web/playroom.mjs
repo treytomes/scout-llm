@@ -9,6 +9,8 @@ const names={coral:'coral spoon',mint:'mint spoon',disc:'red disc',square:'blue 
 const display=value=>names[value] || value || 'empty';
 let room, replay, scripted;
 const actors=new Room().header.roster;
+const nudge=el('nudge');
+nudge.onchange=render;
 function select(label,values) {
   const field=document.createElement('select');
   field.setAttribute('aria-label',label);
@@ -21,6 +23,7 @@ const controls=actors.map(({id,verbs,body})=>{
   const name=document.createElement('strong');name.textContent=id;
   const choices=document.createElement('div');choices.className='choices';
   const verb=select(id+' action',verbs);choices.append(verb);
+  verb.onchange=render;
   const coords=body==='hand'?['X','Y'].map(axis=>{
     const label=document.createElement('label');label.textContent=axis+' ';
     const field=select(id+' '+axis,[0,1,2,3,4,5,6,7]);
@@ -31,6 +34,7 @@ const controls=actors.map(({id,verbs,body})=>{
   return {verb,coords,inventory};
 });
 function stage([scout='wait',trey,naomi]=[]) {
+  nudge.value='';
   controls[0].verb.value=scout;
   [trey,naomi].forEach((move,i)=>{
     const c=controls[i+1];c.verb.value=move?.[0]??'wait';
@@ -55,6 +59,22 @@ function line(frame) {
   const outcomes=frame.results.map((v,i)=>`${actors[i].id}: ${v.replace(/coral|mint/g,display)}`);
   return `${frame.input.tick} · ${outcomes.join('  /  ')}`;
 }
+function showMotion(motion) {
+  el('motion').hidden=!motion;
+  if (!motion) return;
+  const {intent,forward,right,turn}=motion;
+  el('command').textContent=intent ? `Last: ${intent}` : 'No command yet';
+  let description='Stationary';
+  if (forward) description=forward>0?'Forward':'Backward';
+  if (right) description=right>0?'Right':'Left';
+  if (turn) description=turn>0?'Turned right':'Turned left';
+  el('movement').textContent=description;
+  for (const axis of ['forward','right','turn']) {
+    const value=motion[axis];
+    el(axis).textContent=value>0?`+${value}`:String(value);
+    el(axis).classList.toggle('active',value!==0);
+  }
+}
 function render() {
   const player=replay??room;
   const {tick,frame}=player;
@@ -71,10 +91,13 @@ function render() {
   el('heading').textContent=replay?'Recorded actions':'Next actions';
   el('hint').textContent=replay?'Read only. Exit to resume your room.':full?'Tick limit reached. Replay or reset.':scripted?
     'Two spoons · Step through six turns, or switch to Manual to choose actions.':
-    'Choose actions, then Step. Hands reach X 2–4, Y 3–5. Origin (0,0) is top left.';
+    'Nudge only when all three wait. Hands reach X 2–4, Y 3–5 from the top left.';
+  if (replay) nudge.value=frame?.input?.nudge??'';
+  nudge.disabled=locked || controls.some(c=>c.verb.value!=='wait');
+  showMotion(frame?.motion);
   const targets=replay?targetsAt(tick):currentTargets();
   controls.forEach(({verb,coords,inventory},i)=>{
-    verb.disabled=locked;
+    verb.disabled=locked || !!nudge.value;
     inventory.textContent=frame?`Holding: ${display(frame.state.held[i])}`:'—';
     coords.forEach((field,j)=>{field.disabled=locked;if(replay)field.value=targets[i-1][j];});
     if(replay)verb.value=frame?.input?.intents[i].verb??'wait';
@@ -109,16 +132,19 @@ el('step').onclick=()=>{
   if(replay) replay.next();
   else {
     const moves=currentTargets().map((xy,i)=>[controls[i+1].verb.value,...xy]);
-    room.submit(batch(room,controls[0].verb.value,...moves));
+    const input=batch(room,controls[0].verb.value,...moves);
+    if (nudge.value) input.nudge=nudge.value;
+    room.submit(input);
     if(room.tick>=demo.length)scripted=false;
     stage(scripted?demo[room.tick]:[]);
   }
   render();
 };
 el('replay').onclick=()=>{
-  if(replay) {replay=null;stage(saved);}
+  if(replay) {replay=null;stage(saved.moves);nudge.value=saved.direction;}
   else {
-    saved=[controls[0].verb.value,...currentTargets().map((xy,i)=>[controls[i+1].verb.value,...xy])];
+    const moves=currentTargets().map((xy,i)=>[controls[i+1].verb.value,...xy]);
+    saved={moves:[controls[0].verb.value,...moves],direction:nudge.value};
     replay=new Replay(room.header,room.history);
   }
   render();
